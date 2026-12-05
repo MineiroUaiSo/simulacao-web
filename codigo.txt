@@ -1,0 +1,2694 @@
+
+## simrenda/__init__.py
+
+
+## simrenda/agenda.py
+from calendar import monthrange
+from dataclasses import dataclass
+from datetime import date, timedelta
+import numpy as np
+from simrenda.calendario import ajustar_vencimento, dia_de_pagamento
+from simrenda.fase_mensal import Grade, dias_de_fatura, fator_aluguel, indice_mensal, passo_do_mes
+from simrenda.parametros import duvida, estrutura
+from simrenda.tributos import liquido_plantao_base
+_MESES_ANO = 12
+
+@dataclass
+class Agenda:
+    renda_plantao: np.ndarray
+    renda_outras: np.ndarray
+    essenciais: np.ndarray
+    tributos: np.ndarray
+    cartao: np.ndarray
+    outros: np.ndarray
+    marketing: np.ndarray
+
+class _Construtor:
+
+    def __init__(self, cfg, par, passos, macro, opcoes):
+        self.cfg, self.par, self.macro, self.opcoes = (cfg, par, macro, opcoes)
+        self.n = len(par['caixa_inicial'])
+        self.passos = passos
+        self.grade = Grade(cfg, passos)
+        self.inicio = self.grade.inicio
+        self.desde = opcoes.get('desde', self.inicio)
+        self.meses = range(1, int(passos.indice_mes.max()) + 1)
+        forma = (self.n, len(self.grade))
+        self.agenda = Agenda(*(np.zeros(forma, order='F') for _ in range(7)))
+        if macro is not None:
+            self.precos = _precos_de_despesa(cfg, passos, macro)
+
+    def ano_mes(self, indice):
+        anos, mes = divmod(self.inicio.month - 1 + indice - 1, _MESES_ANO)
+        return (self.inicio.year + anos, mes + 1)
+
+    def data(self, indice, dia):
+        return dia_de_pagamento(*self.ano_mes(indice), dia)
+
+    def lancar(self, coluna, d, valor, nominal=None):
+        obrigacao = not coluna.startswith('renda')
+        t = self.grade.slot(d, nominal or d, obrigacao)
+        if d >= self.desde and t is not None:
+            getattr(self.agenda, coluna)[:, t] += valor
+
+    def pagar_em(self, coluna, d, valor):
+        prorroga = duvida(self.cfg, 'vencimento_feriado_prorroga')
+        regra = 'posterior' if prorroga else 'igual'
+        self.lancar(coluna, ajustar_vencimento(d, regra), valor, d)
+
+    def receber_em(self, coluna, d, valor):
+        regra = duvida(self.cfg, 'plantao_regra_pagamento')
+        self.lancar(coluna, ajustar_vencimento(d, regra), valor, d)
+
+def _precos_de_despesa(cfg, passos, macro):
+    base = estrutura(cfg, 'fase_mensal')['mes_base_precos']
+    indice = indice_mensal(passos, macro, 'ipca')
+    fator = np.ones_like(indice)
+    fator[base:] = indice[base:] / indice[min(base, len(indice)) - 1]
+    return fator
+
+def _bruto_base(c):
+    modo = duvida(c.cfg, 'renda_plantao_base_modo')
+    if modo == 'bruto_informado':
+        return c.par['renda_plantao_bruta_alt']
+    if modo == 'horas_x_preco':
+        return _bruto_por_horas(c)
+    raise ValueError(f'renda_plantao_base_modo inválido: {modo}')
+
+def _descontar_simples(c, valor):
+    faixas = estrutura(c.cfg, 'simples_anexo3')['faixas']
+    return liquido_plantao_base(valor, _MESES_ANO * _bruto_base(c), faixas)
+
+def _liquido_base(c):
+    if 'renda_plantao_base_fixa' in c.opcoes:
+        return np.full(c.n, float(c.opcoes['renda_plantao_base_fixa']))
+    return _descontar_simples(c, _bruto_base(c))
+
+def _renda_dezembro(c, valor):
+    if duvida(c.cfg, 'plantao_informado_liquido'):
+        return valor
+    return _descontar_simples(c, valor)
+
+def _bruto_por_horas(c):
+    preco = estrutura(c.cfg, 'plantao_valor_12h')
+    horas_plantao = estrutura(c.cfg, 'extra_plantao')['horas']
+    horas = c.par['plantao_base_horas_mes']
+    fds = c.par['plantao_frac_fim_semana']
+    medio = preco['dia_util'] * (1 - fds) + preco['fim_de_semana'] * fds
+    return horas / horas_plantao * medio
+
+def _renda_plantao(c):
+    liquido = _liquido_base(c)
+    dezembro = estrutura(c.cfg, 'renda_plantao_dez')
+    primeiro = date.fromisoformat(dezembro['data'])
+    c.receber_em('renda_plantao', primeiro, _renda_dezembro(c, dezembro['valor']))
+    dia = duvida(c.cfg, 'plantao_dia_pagamento')
+    for m in c.meses:
+        d = c.data(m, dia)
+        if (d.year, d.month) <= (primeiro.year, primeiro.month):
+            continue
+        valor = liquido
+        anos = (m - 1) // _MESES_ANO
+        if anos:
+            t = passo_do_mes(c.passos, anos * _MESES_ANO + 1)
+            real = (1 + c.par['plantao_reajuste_real_aa']) ** anos
+            valor = liquido * c.macro.indice_precos[:, t] * real
+        c.receber_em('renda_plantao', d, valor)
+
+def _outro_empregada(c, m):
+    cenario = duvida(c.cfg, 'outro_cenario')
+    if cenario == 'mantem':
+        return np.ones(c.n)
+    if cenario == 'retorno':
+        return np.full(c.n, float(m) >= c.par['outro_retorno_mes'][0])
+    if cenario == 'sai':
+        return (m - 2 >= c.par['outro_meses_recolocacao']).astype(float)
+    raise ValueError(f'outro_cenario inválido: {cenario}')
+
+def _outro_renda(c, ajuda):
+    dez = estrutura(c.cfg, 'outro_renda_dez')
+    primeiro = date.fromisoformat(dez['data'])
+    c.receber_em('renda_outras', primeiro, dez['valor'] - ajuda)
+    for m in c.meses:
+        d = c.data(m, int(c.par['outro_renda_dia'][0]))
+        if (d.year, d.month) > (primeiro.year, primeiro.month):
+            c.receber_em('renda_outras', d, c.par['outro_renda_recolocada'] * _outro_empregada(c, m))
+
+def _outro(c):
+    ajuda = estrutura(c.cfg, 'outro_ajuda')
+    if duvida(c.cfg, 'outro_ajuda_devolve_meses'):
+        raise NotImplementedError('devolução da ajuda não modelada (D7)')
+    c.lancar('renda_outras', date.fromisoformat(ajuda['data']), ajuda['valor'])
+    if duvida(c.cfg, 'escopo') == 'individual':
+        return
+    _outro_renda(c, ajuda['valor'])
+    dia = c.cfg['parametros']['outro_custo_mes']['valores']['dia']
+    for m in c.meses:
+        if m >= c.par['outro_custo_mes_inicial'][0]:
+            c.pagar_em('outros', c.data(m, dia), c.par['outro_custo_mes'] * c.precos[m - 1])
+
+def _primeiro_mes_fixas(c):
+    return 2 if duvida(c.cfg, 'dez_nao_cartao_ja_pago') else 1
+
+def _parcela_familiar(c, mes):
+    familiar = estrutura(c.cfg, 'familiar_degraus')
+    if mes > familiar['n_parcelas']:
+        return 0.0
+    degraus = [dict(d) for d in familiar['degraus']]
+    if duvida(c.cfg, 'familiar_degraus') == 'adiado':
+        degraus[1] = {**degraus[1], 'mes': degraus[1]['mes'] + 1}
+    return [d['valor'] for d in degraus if d['mes'] <= mes][-1]
+
+def _gasolina(c, mes, valor):
+    ano, numero = c.ano_mes(mes)
+    dias = monthrange(ano, numero)[1]
+    for k in range(dias):
+        c.lancar('essenciais', date(ano, numero, 1) + timedelta(days=k), valor / dias)
+
+def _fixas(c):
+    venc = duvida(c.cfg, 'vencimentos')
+    aluguel = estrutura(c.cfg, 'aluguel')['valor']
+    contas = estrutura(c.cfg, 'contas')
+    reajuste = fator_aluguel(c.cfg, c.passos, c.macro)
+    for m in c.meses:
+        if m < _primeiro_mes_fixas(c):
+            continue
+        c.pagar_em('essenciais', c.data(m, venc['aluguel']), aluguel * reajuste[m - 1])
+        c.pagar_em('essenciais', c.data(m, venc['familiar']), _parcela_familiar(c, m))
+        c.pagar_em('essenciais', c.data(m, venc['contas']), sum(contas['itens'].values()) * c.precos[m - 1])
+        gasolina = contas['gasolina_diluida'] * c.precos[m - 1]
+        if venc['gasolina'] == 'diluida':
+            _gasolina(c, m, gasolina)
+        else:
+            c.pagar_em('essenciais', c.data(m, venc['gasolina']), gasolina)
+
+def _cartao(c, corte, rng):
+    fatura = estrutura(c.cfg, 'cartao_fatura')
+    ruido = estrutura(c.cfg, 'cartao_ruido')
+    dia = duvida(c.cfg, 'vencimentos')['fatura_cartao']
+    piso = c.par['cartao_piso']
+    for m in c.meses:
+        valor = fatura['por_mes'].get(str(m), fatura['depois'])
+        if m >= ruido['mes_inicial']:
+            valor = np.maximum(valor - corte, np.minimum(piso, valor))
+            if rng is not None:
+                z = rng.standard_normal(c.n)
+                valor = valor * ruido['mediana'] * np.exp(ruido['desvio_mensal'] * z)
+        valor = valor * c.precos[m - 1] + _variacao_usd(c, m)
+        c.pagar_em('cartao', c.data(m, dia), np.maximum(valor, 0))
+
+def _variacao_usd(c, m):
+    if m <= estrutura(c.cfg, 'fase_mensal')['mes_base_precos']:
+        return 0.0
+    cambio = c.macro.cambio
+    delta = cambio[:, passo_do_mes(c.passos, m)] - cambio[:, 0]
+    return c.par['assinaturas_usd'] * delta * (1 + c.par['iof_cambio'])
+
+def datas_de_fatura(cfg, passos):
+    vazio = {'caixa_inicial': np.zeros(1)}
+    c = _Construtor(cfg, vazio, passos, None, {})
+    dia = duvida(cfg, 'vencimentos')['fatura_cartao']
+    regra = 'posterior' if duvida(cfg, 'vencimento_feriado_prorroga') else 'igual'
+    nominais = [c.data(m, dia) for m in range(1, max(c.meses) + 3)]
+    return dias_de_fatura(c.grade, nominais, [ajustar_vencimento(d, regra) for d in nominais])
+
+def montar(cfg, par, passos, macro, corte, rng, opcoes):
+    c = _Construtor(cfg, par, passos, macro, opcoes)
+    if not opcoes.get('sem_renda_plantao'):
+        _renda_plantao(c)
+    if not opcoes.get('sem_outro'):
+        _outro(c)
+    if not opcoes.get('sem_despesas_fixas'):
+        _fixas(c)
+        _cartao(c, corte, rng)
+    for d, valor in opcoes.get('eventos_extra', ()):
+        coluna = 'renda_outras' if valor >= 0 else 'cartao'
+        c.lancar(coluna, d, abs(valor))
+    return c.agenda
+
+## simrenda/calendario.py
+from calendar import monthrange
+from dataclasses import dataclass
+from datetime import date, timedelta
+import numpy as np
+HORIZONTE_MIN, HORIZONTE_MAX = (3, 120)
+DIAS_FASE_DIARIA = 90
+FERIADOS_FIXOS = {ano: frozenset((date(ano, mes, dia) for mes, dia in dias)) for ano, dias in {2026: ((1, 1), (2, 16), (2, 17), (4, 3), (4, 21), (5, 1), (6, 4), (9, 7), (10, 12), (11, 2), (11, 15), (11, 20), (12, 25)), 2027: ((1, 1), (2, 8), (2, 9), (3, 26), (4, 21), (5, 1), (5, 27), (9, 7), (10, 12), (11, 2), (11, 15), (11, 20), (12, 25))}.items()}
+_DATAS_NACIONAIS = ((1, 1), (4, 21), (5, 1), (9, 7), (10, 12), (11, 2), (11, 15), (11, 20), (12, 25))
+_MOVEIS = (-48, -47, -2, 60)
+
+@dataclass(frozen=True)
+class Passos:
+    data_ini: np.ndarray
+    data_fim: np.ndarray
+    tipo: np.ndarray
+    indice_mes: np.ndarray
+    dia_do_mes: np.ndarray
+    semana: np.ndarray
+
+def pascoa(ano: int) -> date:
+    a = ano % 19
+    b, c = divmod(ano, 100)
+    d, e = divmod(b, 4)
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = divmod(c, 4)
+    j = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * j) // 451
+    mes, dia = divmod(h + j - 7 * m + 114, 31)
+    return date(ano, mes, dia + 1)
+
+def calcular_feriados(ano: int) -> frozenset:
+    domingo = pascoa(ano)
+    fixos = {date(ano, mes, dia) for mes, dia in _DATAS_NACIONAIS}
+    moveis = {domingo + timedelta(days=n) for n in _MOVEIS}
+    return frozenset(fixos | moveis)
+
+def eh_dia_util(d: date) -> bool:
+    feriados = FERIADOS_FIXOS.get(d.year) or calcular_feriados(d.year)
+    return d.weekday() < 5 and d not in feriados
+
+def ajustar_vencimento(d: date, regra: str) -> date:
+    sentidos = {'posterior': 1, 'anterior': -1, 'igual': 0}
+    if regra not in sentidos:
+        raise ValueError(f'regra de vencimento inválida: {regra!r}')
+    passo = timedelta(days=sentidos[regra])
+    while passo and (not eh_dia_util(d)):
+        d += passo
+    return d
+
+def dia_de_pagamento(ano: int, mes: int, dia: int) -> date:
+    return date(ano, mes, min(dia, monthrange(ano, mes)[1]))
+
+def dia_indice(data_inicio: date, d: date) -> int:
+    return (d - data_inicio).days
+
+def mes_indice(data_inicio: date, d: date) -> int:
+    return (d.year - data_inicio.year) * 12 + d.month - data_inicio.month + 1
+
+def _mes_numero(data_inicio: date, indice: int) -> tuple:
+    anos, mes = divmod(data_inicio.month - 1 + indice - 1, 12)
+    return (data_inicio.year + anos, mes + 1)
+
+def _fim_do_mes(ano: int, mes: int) -> date:
+    return date(ano, mes, monthrange(ano, mes)[1])
+
+def _passos_diarios(data_inicio: date, fim: date) -> list:
+    linhas = []
+    for n in range(dia_indice(data_inicio, fim) + 1):
+        d = data_inicio + timedelta(days=n)
+        linhas.append((d, d, 'dia', mes_indice(data_inicio, d), d.day, n // 7))
+    return linhas
+
+def _passos_mensais(data_inicio: date, primeiro: int, ultimo: int) -> list:
+    linhas = []
+    for indice in range(primeiro, ultimo + 1):
+        ano, mes = _mes_numero(data_inicio, indice)
+        linhas.append((date(ano, mes, 1), _fim_do_mes(ano, mes), 'mes', indice, 0, -1))
+    return linhas
+
+def construir_passos(data_inicio: date, horizonte_meses: int) -> Passos:
+    if not HORIZONTE_MIN <= horizonte_meses <= HORIZONTE_MAX:
+        raise ValueError(f'horizonte fora de 3..120: {horizonte_meses}')
+    dia_90 = data_inicio + timedelta(days=DIAS_FASE_DIARIA)
+    fim_h = _fim_do_mes(*_mes_numero(data_inicio, horizonte_meses))
+    curto = fim_h <= dia_90
+    fim_diario = dia_90 if curto else _fim_do_mes(dia_90.year, dia_90.month)
+    linhas = _passos_diarios(data_inicio, fim_diario)
+    primeiro = mes_indice(data_inicio, fim_diario) + 1
+    linhas += _passos_mensais(data_inicio, primeiro, horizonte_meses)
+    ini, fim, tipo, mes, dia, semana = zip(*linhas)
+    return Passos(np.array(ini, dtype='datetime64[D]'), np.array(fim, dtype='datetime64[D]'), np.array(tipo, dtype='<U3'), np.array(mes, dtype=np.int64), np.array(dia, dtype=np.int64), np.array(semana, dtype=np.int64))
+
+## simrenda/cenario.py
+import copy
+import json
+import math
+import tempfile
+from pathlib import Path
+from simrenda.parametros import carregar
+_CAMPOS = ('id', 'dist', 'valores', 'unidade', 'tag', 'fonte', 'cargas', 'descricao')
+
+class ErroCenario(ValueError):
+    pass
+
+def _exigir(condicao, mensagem):
+    if not condicao:
+        raise ErroCenario(mensagem)
+
+def ler(caminho) -> dict:
+    try:
+        return json.loads(Path(caminho).read_text(encoding='utf-8'))
+    except OSError as erro:
+        raise ErroCenario(f"não consegui ler '{caminho}': {erro.strerror}")
+    except json.JSONDecodeError as erro:
+        raise ErroCenario(f"'{caminho}' não é JSON válido: {erro}")
+
+def _numero(x) -> bool:
+    return isinstance(x, (int, float)) and (not isinstance(x, bool)) and math.isfinite(x)
+
+def _compativel(novo, base) -> bool:
+    if isinstance(base, bool):
+        return isinstance(novo, bool)
+    if _numero(base):
+        return _numero(novo)
+    return isinstance(novo, type(base))
+
+def _fundir(base, extra):
+    if not (isinstance(base, dict) and isinstance(extra, dict)):
+        return copy.deepcopy(extra)
+    novo = copy.deepcopy(base)
+    for chave, valor in extra.items():
+        novo[chave] = _fundir(base.get(chave), valor)
+    return novo
+
+def _conferir_valores(ident, base, novos):
+    for campo, valor in novos.items():
+        _exigir(campo in base['valores'], f"parâmetro '{ident}': campo desconhecido '{campo}' (existem: {', '.join(base['valores'])})")
+        atual = base['valores'][campo]
+        _exigir(_compativel(valor, atual), f"parâmetro '{ident}.{campo}': valor inválido {valor!r}")
+
+def _parametro(cfg, ident, extra):
+    _exigir(ident in cfg['parametros'], f"chave desconhecida: '{ident}'")
+    _exigir(isinstance(extra, dict), f"parâmetro '{ident}': esperado um objeto JSON")
+    estranhos = set(extra) - set(_CAMPOS)
+    _exigir(not estranhos, f"parâmetro '{ident}': campo desconhecido {sorted(estranhos)}")
+    base = cfg['parametros'][ident]
+    novo = _fundir(base, extra)
+    if novo['dist'] != base['dist']:
+        novo['valores'] = copy.deepcopy(extra.get('valores', {}))
+    else:
+        _exigir(isinstance(extra.get('valores', {}), dict), f"parâmetro '{ident}': 'valores' deve ser um objeto")
+        _conferir_valores(ident, base, extra.get('valores', {}))
+    cfg['parametros'][ident] = novo
+
+def _duvida(cfg, chave, valor):
+    _exigir(chave in cfg['duvidas'], f"chave desconhecida: '{chave}'")
+    item = cfg['duvidas'][chave]
+    base = item['valor']
+    _exigir(_compativel(valor, base), f"dúvida '{chave}': valor inválido {valor!r} (atual: {base!r})")
+    if isinstance(base, str):
+        aceitos = [base, *item.get('alternativas', [])]
+        _exigir(valor in aceitos, f"dúvida '{chave}': valor inválido {valor!r}; aceitos: {', '.join(map(str, aceitos))}")
+    item['valor'] = copy.deepcopy(valor)
+
+def _aplicar_arquivo(cfg, extra):
+    _exigir(isinstance(extra, dict), 'o cenário deve ser um objeto JSON')
+    estranhos = [k for k in extra if k not in ('parametros', 'duvidas') and k[:1] != '_']
+    _exigir(not estranhos, f'chave desconhecida no cenário: {estranhos}')
+    for ident, trecho in extra.get('parametros', {}).items():
+        _parametro(cfg, ident, trecho)
+    for chave, valor in extra.get('duvidas', {}).items():
+        if isinstance(valor, dict) and set(valor) == {'valor'}:
+            valor = valor['valor']
+        _duvida(cfg, chave, valor)
+
+def _fixar(cfg, ident, valor):
+    spec = cfg['parametros'][ident]
+    _exigir(spec['dist'] != 'estrutura', f"'{ident}' é uma estrutura: use {ident}.campo=valor")
+    if spec['dist'] == 'bern':
+        return _parametro(cfg, ident, {'valores': {'p': valor}})
+    if spec['dist'] == 'fixo':
+        return _parametro(cfg, ident, {'valores': {'valor': valor}})
+    _exigir(_numero(valor), f"'{ident}': valor inválido {valor!r}")
+    cfg['parametros'][ident] = {**spec, 'dist': 'fixo', 'valores': {'valor': valor}, 'cargas': {}}
+
+def _aplicar_set(cfg, texto):
+    chave, sinal, bruto = texto.partition('=')
+    _exigir(sinal and chave and bruto, f"--set espera chave=valor: '{texto}'")
+    try:
+        valor = json.loads(bruto)
+    except json.JSONDecodeError:
+        valor = bruto
+    ident, ponto, campo = chave.partition('.')
+    if ponto:
+        extra = {campo: valor} if campo in _CAMPOS else {'valores': {campo: valor}}
+        _parametro(cfg, ident, extra)
+    elif chave in cfg['duvidas']:
+        _duvida(cfg, chave, valor)
+    else:
+        _exigir(chave in cfg['parametros'], f"chave desconhecida: '{chave}'")
+        _fixar(cfg, chave, valor)
+
+def _validar(cfg):
+    with tempfile.TemporaryDirectory() as pasta:
+        caminho = Path(pasta) / 'cfg.json'
+        caminho.write_text(json.dumps(cfg), encoding='utf-8')
+        try:
+            return carregar(caminho)
+        except (ValueError, TypeError) as erro:
+            raise ErroCenario(f'configuração inválida: {erro}')
+
+def montar(base, extra=None, sets=()) -> dict:
+    cfg = carregar(base)
+    if extra is not None:
+        _aplicar_arquivo(cfg, extra)
+    for texto in sets:
+        _aplicar_set(cfg, texto)
+    return _validar(cfg)
+
+def com_premissas(resultados: dict, cfg: dict) -> dict:
+    return {**resultados, 'premissas': {'parametros': cfg['parametros'], 'duvidas': cfg['duvidas']}}
+
+## simrenda/choques.py
+from dataclasses import dataclass
+import numpy as np
+from simrenda.distribuicoes import amostrar_u, bernoulli, poisson_inversa
+_DIAS_ANO = 365.0
+_DIAS_MES = _DIAS_ANO / 12
+_HORAS_REFERENCIA = 42.0
+_HORAS_POR_UNIDADE_K = 10.0
+_MAX_EVENTOS_PASSO = 3
+_TOLERANCIA_MESES = 1e-09
+
+@dataclass
+class EstadoChoques:
+    fator_saude: np.ndarray
+    em_burnout_ate: np.ndarray
+    afastado_ate: np.ndarray
+    meses_no_ritmo: np.ndarray
+    pagador_atraso_ate: np.ndarray
+    pagador_calote: np.ndarray
+    escala_fator: np.ndarray
+    escala_reposicao_ate: np.ndarray
+    n_burnout: np.ndarray
+    n_afastamento: np.ndarray
+    n_atraso: np.ndarray
+    n_perda_escala: np.ndarray
+
+    @classmethod
+    def criar(cls, n):
+        zeros = {nome: np.zeros(n) for nome in cls.__dataclass_fields__}
+        zeros['fator_saude'] = np.ones(n)
+        zeros['escala_fator'] = np.ones(n)
+        for nome in ('n_burnout', 'n_afastamento', 'n_atraso', 'n_perda_escala'):
+            zeros[nome] = np.zeros(n, dtype=int)
+        return cls(**zeros)
+
+def horas_semana_total(plantao_h, extra_h, projeto_h):
+    return np.asarray(plantao_h, dtype=float) + extra_h + projeto_h
+
+def risco_burnout_mensal(horas_semana, meses_no_ritmo, par):
+    excesso = np.asarray(horas_semana, dtype=float) - _HORAS_REFERENCIA
+    risco = par['burnout_prob_aa'] / 12 * np.exp(par['burnout_k'] * excesso / _HORAS_POR_UNIDADE_K)
+    cansado = np.asarray(meses_no_ritmo) >= par['T_fadiga'] - _TOLERANCIA_MESES
+    return risco * np.where(cansado, par['m_fadiga'], 1.0)
+
+def _prob_passo(prob_periodo, dias_periodo, dt_dias):
+    prob = np.clip(prob_periodo, 0.0, 1.0)
+    return 1 - (1 - prob) ** (dt_dias / dias_periodo)
+
+def _disparar(ate, contador, u, prob, dia, duracao_meses):
+    novo = bernoulli(u, prob) & (ate <= dia)
+    ate[:] = np.where(novo, dia + np.multiply(duracao_meses, _DIAS_MES), ate)
+    contador += novo
+
+def atualizar_saude(estado, horas_semana, dia, dt_dias, par, rng):
+    u_burnout, u_afastamento = rng.random((2, estado.fator_saude.size))
+    risco = risco_burnout_mensal(horas_semana, estado.meses_no_ritmo, par)
+    _disparar(estado.em_burnout_ate, estado.n_burnout, u_burnout, _prob_passo(risco, _DIAS_MES, dt_dias), dia, par['burnout_duracao_meses'])
+    _disparar(estado.afastado_ate, estado.n_afastamento, u_afastamento, _prob_passo(par['afastamento_prob_aa'], _DIAS_ANO, dt_dias), dia, par['afastamento_duracao_meses'])
+    no_ritmo = np.asarray(horas_semana) >= _HORAS_REFERENCIA
+    estado.meses_no_ritmo[:] = np.where(no_ritmo, estado.meses_no_ritmo + dt_dias / _DIAS_MES, 0.0)
+    capacidade = np.where(estado.em_burnout_ate > dia, 1 - np.asarray(par['burnout_reducao']), 1.0)
+    estado.fator_saude[:] = np.where(estado.afastado_ate > dia, 0.0, np.clip(capacidade, 0.0, 1.0))
+
+def atualizar_pagador(estado, dia, dt_dias, par, rng):
+    u_atraso, u_escala = rng.random((2, estado.fator_saude.size))
+    _disparar(estado.pagador_atraso_ate, estado.n_atraso, u_atraso, _prob_passo(par['atraso_pagador_prob_aa'], _DIAS_ANO, dt_dias), dia, par['atraso_pagador_duracao_meses'])
+    _disparar(estado.escala_reposicao_ate, estado.n_perda_escala, u_escala, _prob_passo(par['perda_escala_prob_aa'], _DIAS_ANO, dt_dias), dia, par['perda_escala_reposicao_meses'])
+    estado.pagador_calote[:] = np.where(estado.pagador_atraso_ate > dia, par['calote_frac'], 0.0)
+    estado.escala_fator[:] = np.where(estado.escala_reposicao_ate > dia, 1 - np.asarray(par['perda_escala_reducao']), 1.0)
+
+def _soma_eventos(u, taxa_aa, spec_valor, dt_dias):
+    taxa = np.asarray(taxa_aa, dtype=float) * dt_dias / _DIAS_ANO
+    contagem = poisson_inversa(u[0], taxa)
+    valores = amostrar_u(spec_valor, u[1:])
+    ordem = np.arange(_MAX_EVENTOS_PASSO)[:, None]
+    return np.where(ordem < contagem, valores, 0.0).sum(axis=0)
+
+def despesas_e_entradas_inesperadas(dt_dias, par, rng, n):
+    u = rng.random((2, 1 + _MAX_EVENTOS_PASSO, n))
+    despesa, entrada = (_soma_eventos(u[i], par[nome + '_taxa_aa'], par[nome + '_valor'], dt_dias) for i, nome in enumerate(('despesa_inesperada', 'entrada_inesperada')))
+    return (despesa, entrada)
+
+## simrenda/credito.py
+from dataclasses import dataclass, field
+import numpy as np
+CARTAO = ('ponte_outro_cartao', 'rotativo', 'parcelado_cartao', 'atraso_fatura')
+FORA_DO_CARTAO = ('pessoal', 'composicao_dividas', 'giro_pj', 'desconto_recebiveis_pj')
+INSTRUMENTOS = CARTAO + FORA_DO_CARTAO
+PARCELADOS = ('parcelado_cartao',) + FORA_DO_CARTAO
+COM_ATRASO = ('atraso_fatura', 'inadimplencia')
+COM_TETO_LEGAL = CARTAO + ('inadimplencia',)
+_CENTAVO = 1e-06
+_DIAS_MES = 30
+_DIAS_MAX_IOF = 365
+_SEM_DATA = -1
+
+@dataclass
+class Conta:
+    saldo: np.ndarray
+    principal: np.ndarray
+    original: np.ndarray
+    encargos: np.ndarray
+    juros_comp: np.ndarray
+    taxa_am: np.ndarray
+    vencimento: np.ndarray
+    inicio: np.ndarray
+    parcela: np.ndarray
+    parcela_aberta: np.ndarray
+    idade_iof: np.ndarray
+
+def _conta_vazia(n):
+    zeros = {nome: np.zeros(n) for nome in Conta.__dataclass_fields__}
+    zeros['vencimento'] = np.full(n, _SEM_DATA)
+    zeros['inicio'] = np.full(n, _SEM_DATA)
+    return Conta(**zeros)
+
+@dataclass
+class EstadoCredito:
+    contas: dict
+    limite_usado: np.ndarray
+    credito_tomado: np.ndarray
+    credito_pago: np.ndarray
+    juros_e_encargos: np.ndarray
+    ponte_modo: str = 'taxa_unica'
+    dia: int = field(default=0)
+
+    @classmethod
+    def novo(cls, n, ponte_modo='taxa_unica'):
+        if ponte_modo not in ('taxa_unica', 'mensal'):
+            raise ValueError(f'ponte_modo inválido: {ponte_modo}')
+        contas = {nome: _conta_vazia(n) for nome in INSTRUMENTOS + ('inadimplencia',)}
+        return cls(contas, *(np.zeros(n) for _ in range(4)), ponte_modo=ponte_modo)
+
+    @property
+    def inadimplencia(self):
+        return self.contas['inadimplencia'].saldo
+
+def custo_ponte_taxa_unica(valor, taxa):
+    return np.asarray(valor, float) * taxa
+
+def juros_periodo(saldo, taxa_am, dias):
+    fator = (1 + np.asarray(taxa_am, float)) ** (np.asarray(dias) / _DIAS_MES)
+    return np.asarray(saldo, float) * (fator - 1)
+
+def iof(valor, dias, taxa_dia=8.2e-05, taxa_fixa=0.0038):
+    dias = np.minimum(dias, _DIAS_MAX_IOF)
+    return np.asarray(valor, float) * (taxa_dia * dias + taxa_fixa)
+
+def aplicar_teto_legal(encargos_acum, principal_original, teto=1.0):
+    return np.minimum(encargos_acum, np.asarray(principal_original) * teto)
+
+def _taxa(nome, par):
+    if nome == 'atraso_fatura' or nome == 'inadimplencia':
+        return par['rotativo'] + par['atraso_mora_am']
+    return par[nome]
+
+def _lancar(estado, nome, valor, par):
+    conta = estado.contas[nome]
+    if nome in COM_TETO_LEGAL:
+        total = aplicar_teto_legal(conta.encargos + valor, conta.original, par['teto_legal_cartao'])
+        valor = np.maximum(total - conta.encargos, 0)
+    conta.encargos += valor
+    conta.saldo += valor
+    estado.juros_e_encargos += valor
+    return valor
+
+def _lancar_iof(estado, nome, valor):
+    estado.contas[nome].saldo += valor
+    estado.juros_e_encargos += valor
+
+def _prazo(nome, par):
+    return np.maximum(par[f'{nome}_prazo_meses'], 1)
+
+def _abrir(estado, nome, valor, par, dia, vencimento):
+    conta = estado.contas[nome]
+    usa = valor > 0
+    nova = usa & (conta.saldo <= _CENTAVO)
+    padrao = dia if nome in COM_ATRASO else dia + _DIAS_MES
+    venc = padrao if vencimento is None else vencimento
+    conta.vencimento = np.where(nova, venc, conta.vencimento)
+    conta.inicio = np.where(nova, dia, conta.inicio)
+    conta.idade_iof = np.where(nova, 0, conta.idade_iof)
+    conta.taxa_am = np.where(usa, _taxa(nome, par), conta.taxa_am)
+    conta.saldo += valor
+    conta.principal += valor
+    conta.original += valor
+    estado.credito_tomado += valor
+    if nome in PARCELADOS:
+        conta.parcela += valor / _prazo(nome, par)
+        conta.parcela_aberta = np.where(nova, conta.parcela, conta.parcela_aberta)
+
+def _cobrar_na_contratacao(estado, nome, valor, par):
+    if nome == 'ponte_outro_cartao':
+        if estado.ponte_modo == 'taxa_unica':
+            _lancar(estado, nome, custo_ponte_taxa_unica(valor, par[nome]), par)
+        return
+    if nome in COM_ATRASO:
+        _lancar(estado, nome, valor * par['atraso_multa'], par)
+    _lancar_iof(estado, nome, valor * par['iof_credito_fixo'])
+
+def usar_limite(estado, valor, par):
+    valor = np.maximum(valor, 0)
+    livre = np.maximum(par['limite_cartao_disponivel'] - estado.limite_usado, 0)
+    usado = np.minimum(valor, livre)
+    estado.limite_usado = estado.limite_usado + usado
+    return valor - usado
+
+def liberar_limite(estado, valor):
+    estado.limite_usado = np.maximum(estado.limite_usado - valor, 0)
+
+def _cabe(estado, valor, instrumento, par, aprovado):
+    if instrumento in CARTAO:
+        return valor - usar_limite(estado, valor, par)
+    if aprovado is None:
+        raise ValueError(f"'{instrumento}' exige o vetor 'aprovado'")
+    aberto = sum((estado.contas[i].principal for i in FORA_DO_CARTAO))
+    livre = np.maximum(par['teto_emprestimo'] - aberto, 0)
+    return np.where(aprovado, np.minimum(valor, livre), 0.0)
+
+def tomar(estado, valor, instrumento, par, dia, aprovado=None, vencimento=None):
+    if instrumento not in INSTRUMENTOS:
+        raise KeyError(instrumento)
+    valor = np.maximum(np.asarray(valor, float), 0)
+    aceito = _cabe(estado, valor, instrumento, par, aprovado)
+    estado.dia = dia
+    _abrir(estado, instrumento, aceito, par, dia, vencimento)
+    _cobrar_na_contratacao(estado, instrumento, aceito, par)
+    return valor - aceito
+
+def inadimplir(estado, valor, par, dia):
+    valor = np.maximum(np.asarray(valor, float), 0)
+    estado.dia = dia
+    _abrir(estado, 'inadimplencia', valor, par, dia, None)
+    _cobrar_na_contratacao(estado, 'inadimplencia', valor, par)
+
+def _acumular_ponte(estado, dias, par):
+    nome = 'ponte_outro_cartao'
+    conta = estado.contas[nome]
+    if estado.ponte_modo == 'mensal':
+        conta.taxa_am = np.where(conta.saldo > 0, par[nome], conta.taxa_am)
+        _lancar(estado, nome, juros_periodo(conta.saldo, par[nome], dias), par)
+        return
+    vencidos = np.clip(estado.dia - conta.vencimento, 0, dias)
+    vencidos = np.where(conta.vencimento >= 0, vencidos, 0)
+    _lancar(estado, nome, juros_periodo(conta.saldo, par['rotativo'], vencidos), par)
+
+def _acumular_conta(estado, nome, dias, par):
+    conta = estado.contas[nome]
+    conta.taxa_am = np.where(conta.saldo > 0, _taxa(nome, par), conta.taxa_am)
+    if nome in COM_ATRASO:
+        base = np.where(conta.saldo > _CENTAVO, conta.principal + conta.juros_comp, 0)
+        juros = juros_periodo(base, par['rotativo'], dias)
+        conta.juros_comp += juros
+        mora = conta.principal * par['atraso_mora_am'] * dias / _DIAS_MES
+        _lancar(estado, nome, juros + mora, par)
+    else:
+        _lancar(estado, nome, juros_periodo(conta.saldo, _taxa(nome, par), dias), par)
+    dias_iof = np.clip(_DIAS_MAX_IOF - conta.idade_iof, 0, dias)
+    _lancar_iof(estado, nome, conta.principal * par['iof_credito_dia'] * dias_iof)
+    conta.idade_iof += dias
+
+def _converter_rotativo(estado, par):
+    rot = estado.contas['rotativo']
+    parc = estado.contas['parcelado_cartao']
+    idade = estado.dia - rot.inicio
+    muda = (rot.saldo > _CENTAVO) & (idade >= par['rotativo_dias_ate_parcelar'])
+    if not muda.any():
+        return
+    nova = muda & (parc.saldo <= _CENTAVO)
+    for campo in ('saldo', 'original', 'encargos'):
+        getattr(parc, campo)[muda] += getattr(rot, campo)[muda]
+    parc.principal[muda] += rot.principal[muda]
+    parcela = rot.principal / _prazo('parcelado_cartao', par)
+    parc.parcela += np.where(muda, parcela, 0)
+    parc.parcela_aberta = np.where(nova, parc.parcela, parc.parcela_aberta)
+    parc.vencimento = np.where(nova, estado.dia + _DIAS_MES, parc.vencimento)
+    parc.inicio = np.where(nova, estado.dia, parc.inicio)
+    parc.idade_iof = np.where(nova, rot.idade_iof, parc.idade_iof)
+    parc.taxa_am = np.where(muda, par['parcelado_cartao'], parc.taxa_am)
+    _zerar(rot, muda)
+
+def acumular(estado, dias, par):
+    estado.dia += dias
+    _acumular_ponte(estado, dias, par)
+    for nome in estado.contas:
+        if nome != 'ponte_outro_cartao':
+            _acumular_conta(estado, nome, dias, par)
+    _converter_rotativo(estado, par)
+
+def _zerar(conta, onde):
+    for nome in Conta.__dataclass_fields__:
+        vazio = _SEM_DATA if nome in ('vencimento', 'inicio') else 0
+        getattr(conta, nome)[onde] = vazio
+
+def _devido(nome, conta, dia):
+    vencida = (conta.vencimento >= 0) & (conta.vencimento <= dia)
+    if nome in PARCELADOS:
+        encargos = np.maximum(conta.saldo - conta.principal, 0)
+        valor = np.minimum(conta.parcela_aberta + encargos, conta.saldo)
+    else:
+        valor = conta.saldo
+    return np.where(vencida, valor, 0.0)
+
+def vencimentos_do_dia(estado, dia):
+    return sum((_devido(n, c, dia) for n, c in estado.contas.items()))
+
+def _abater(estado, nome, valor):
+    conta = estado.contas[nome]
+    encargos = np.maximum(conta.saldo - conta.principal, 0)
+    do_principal = np.clip(valor - encargos, 0, conta.principal)
+    conta.saldo = np.maximum(conta.saldo - valor, 0)
+    conta.principal = conta.principal - do_principal
+    conta.parcela_aberta = np.maximum(conta.parcela_aberta - do_principal, 0)
+    conta.juros_comp = np.minimum(conta.juros_comp, np.maximum(conta.saldo - conta.principal, 0))
+    estado.credito_pago += valor
+    if nome in CARTAO:
+        liberar_limite(estado, do_principal)
+    _zerar(conta, conta.saldo <= _CENTAVO)
+
+def _pagar_por_taxa(estado, caixa, exigivel):
+    nomes = list(estado.contas)
+    taxas = np.stack([estado.contas[n].taxa_am for n in nomes])
+    ordem = np.argsort(-taxas, axis=0, kind='stable')
+    tetos = np.stack([exigivel(n, estado.contas[n]) for n in nomes])
+    ordenado = np.take_along_axis(tetos, ordem, axis=0)
+    antes = np.cumsum(ordenado, axis=0) - ordenado
+    caixa = np.maximum(np.asarray(caixa, float), 0)
+    pagos = np.zeros_like(tetos)
+    np.put_along_axis(pagos, ordem, np.clip(caixa - antes, 0, ordenado), axis=0)
+    for nome, valor in zip(nomes, pagos):
+        _abater(estado, nome, valor)
+    return pagos.sum(axis=0)
+
+def pagar(estado, caixa_livre, dia):
+    estado.dia = dia
+    pago = _pagar_por_taxa(estado, caixa_livre, lambda n, c: _devido(n, c, dia))
+    for nome in PARCELADOS:
+        conta = estado.contas[nome]
+        quitada = (conta.vencimento >= 0) & (conta.vencimento <= dia) & (conta.parcela_aberta <= _CENTAVO)
+        conta.vencimento = conta.vencimento + np.where(quitada, _DIAS_MES, 0)
+        conta.parcela_aberta = np.where(quitada, np.minimum(conta.parcela, conta.principal), conta.parcela_aberta)
+    return pago
+
+def amortizar(estado, caixa_livre):
+
+    def exigivel(nome, conta):
+        if nome == 'ponte_outro_cartao' and estado.ponte_modo == 'taxa_unica':
+            return _devido(nome, conta, estado.dia)
+        return conta.saldo
+    return _pagar_por_taxa(estado, caixa_livre, exigivel)
+
+def divida_total(estado):
+    return sum((c.saldo for c in estado.contas.values()))
+
+def cet_mensal(valor, pagamentos):
+
+    def vpl(taxa):
+        return sum((v / (1 + taxa) ** (d / _DIAS_MES) for d, v in pagamentos)) - valor
+    baixo, alto = (-0.99, 100.0)
+    if vpl(baixo) < 0 or vpl(alto) > 0:
+        raise ValueError('CET fora do intervalo de busca')
+    for _ in range(200):
+        meio = (baixo + alto) / 2
+        baixo, alto = (meio, alto) if vpl(meio) > 0 else (baixo, meio)
+    return (baixo + alto) / 2
+
+## simrenda/distribuicoes.py
+import math
+import numpy as np
+_Z90 = 1.2815515655446004
+_Z95 = 1.6448536269514722
+_EPS = 1e-12
+_PONTOS_BETA = 4001
+_LAMBDA_PERT = 4.0
+_A = (-39.69683028665376, 220.9460984245205, -275.9285104469687, 138.357751867269, -30.66479806614716, 2.506628277459239)
+_B = (-54.47609879822406, 161.5858368580409, -155.6989798598866, 66.80131188771972, -13.28068155288572, 1.0)
+_C = (-0.007784894002430293, -0.3223964580411365, -2.400758277161838, -2.549732539343734, 4.374664141464968, 2.938163982698783)
+_D = (0.007784695709041462, 0.3224671290700398, 2.445134137142996, 3.754408661907416, 1.0)
+_CORTE = 0.02425
+
+def _normal_ppf(p):
+    p = np.clip(p, _EPS, 1 - _EPS)
+    q = p - 0.5
+    r = q * q
+    centro = np.polyval(_A, r) * q / np.polyval(_B, r)
+    t = np.sqrt(-2 * np.log(np.minimum(p, 1 - p)))
+    cauda = np.polyval(_C, t) / np.polyval(_D, t)
+    return np.where(np.abs(q) <= 0.5 - _CORTE, centro, np.where(q < 0, cauda, -cauda))
+
+def _normal_cdf(z):
+    return 0.5 * (1 + math.erf(z / math.sqrt(2)))
+
+def _normal_truncada(u, media, dp, z_min, z_max):
+    baixo, alto = (_normal_cdf(z_min), _normal_cdf(z_max))
+    return media + dp * _normal_ppf(baixo + u * (alto - baixo))
+
+def _fixo(v, u):
+    return np.full(u.shape, float(v['valor']))
+
+def _uniforme(v, u):
+    return v['min'] + u * (v['max'] - v['min'])
+
+def _bern(v, u):
+    return (u < v['p']).astype(float)
+
+def _tri(v, u):
+    a, m, b = (v['min'], v['moda'], v['max'])
+    if b == a:
+        return np.full(u.shape, float(a))
+    corte = (m - a) / (b - a)
+    esquerda = a + np.sqrt(u * (b - a) * (m - a))
+    direita = b - np.sqrt((1 - u) * (b - a) * (b - m))
+    return np.where(u < corte, esquerda, direita)
+
+def _pert(v, u):
+    a, m, b = (v['min'], v['moda'], v['max'])
+    if b == a:
+        return np.full(u.shape, float(a))
+    alfa = 1 + _LAMBDA_PERT * (m - a) / (b - a)
+    beta = 1 + _LAMBDA_PERT * (b - m) / (b - a)
+    x = np.linspace(0.0, 1.0, _PONTOS_BETA)
+    densidade = x ** (alfa - 1) * (1 - x) ** (beta - 1)
+    area = np.cumsum((densidade[1:] + densidade[:-1]) / 2)
+    cdf = np.concatenate(([0.0], area / area[-1]))
+    return a + (b - a) * np.interp(u, cdf, x)
+
+def _ln_quantis(v, u):
+    sigma = (math.log(v['p90']) - math.log(v['p10'])) / (2 * _Z90)
+    return np.exp(math.log(v['p50']) + sigma * _normal_ppf(u))
+
+def _ln_trunc(v, u):
+    minimo, moda_, maximo = (v['min'], v['moda'], v['max'])
+    s = (-_Z95 + math.sqrt(_Z95 ** 2 + 4 * math.log(maximo / moda_))) / 2
+    mu = math.log(moda_) + s * s
+    z_min = (math.log(minimo) - mu) / s if minimo > 0 else -math.inf
+    z_max = (math.log(maximo) - mu) / s
+    x = np.exp(_normal_truncada(u, mu, s, z_min, z_max))
+    return np.clip(x, minimo, maximo)
+
+def _normal_trunc(v, u):
+    media, dp = (v['mediana'], v['dp'])
+    x = _normal_truncada(u, media, dp, (v['min'] - media) / dp, (v['max'] - media) / dp)
+    return np.clip(x, v['min'], v['max'])
+_TIPOS = {'fixo': (_fixo, lambda v: v['valor']), 'tri': (_tri, lambda v: v['moda']), 'pert': (_pert, lambda v: v['moda']), 'ln_quantis': (_ln_quantis, lambda v: v['p50']), 'ln_trunc': (_ln_trunc, lambda v: v['moda']), 'normal_trunc': (_normal_trunc, lambda v: v['mediana']), 'bern': (_bern, lambda v: v['p']), 'uniforme': (_uniforme, lambda v: (v['min'] + v['max']) / 2)}
+
+def _tipo(spec):
+    if spec['dist'] not in _TIPOS:
+        raise ValueError(f"distribuição não amostrável: {spec['dist']!r}")
+    return _TIPOS[spec['dist']]
+
+def amostrar_u(spec, u):
+    amostrador, _ = _tipo(spec)
+    u = np.asarray(u, dtype=float)
+    return np.asarray(amostrador(spec['valores'], u), dtype=float)
+
+def amostrar(spec, n, rng):
+    return amostrar_u(spec, rng.random(n))
+
+def moda(spec):
+    _, central = _tipo(spec)
+    return float(central(spec['valores']))
+
+def _escore(carga, fatores, ruido):
+    soma_quadrados = sum((c * c for c in carga.values()))
+    if soma_quadrados > 1 + _EPS:
+        raise ValueError(f'soma dos quadrados das cargas > 1: {carga}')
+    comum = sum((c * fatores[nome] for nome, c in carga.items()))
+    return comum + math.sqrt(max(0.0, 1 - soma_quadrados)) * ruido
+
+def correlacionar(amostras, cargas, rng):
+    com_carga = sorted((k for k in amostras if cargas.get(k)))
+    saida = {k: v.copy() for k, v in amostras.items()}
+    if not com_carga:
+        return saida
+    n = len(amostras[com_carga[0]])
+    nomes = sorted({f for carga in cargas.values() for f in carga})
+    fatores = {f: rng.standard_normal(n) for f in nomes}
+    for chave in com_carga:
+        escore = _escore(cargas[chave], fatores, rng.standard_normal(n))
+        ordenado = np.sort(amostras[chave])
+        saida[chave][np.argsort(escore, kind='stable')] = ordenado
+    return saida
+
+def poisson_inversa(u, taxa, k_max=60):
+    u, taxa = np.broadcast_arrays(np.asarray(u, dtype=float), np.asarray(taxa, dtype=float))
+    pmf = np.exp(-taxa)
+    cdf = pmf.copy()
+    contagem = np.zeros(u.shape, dtype=int)
+    for k in range(1, k_max + 1):
+        contagem += cdf < u
+        pmf = pmf * taxa / k
+        cdf = cdf + pmf
+    return np.where(taxa > 0, contagem, 0)
+
+def bernoulli(u, p):
+    return np.asarray(u) < p
+
+## simrenda/estudo.py
+import time
+from dataclasses import asdict, replace
+import numpy as np
+from simrenda import estudo_analises as analises
+from simrenda.metricas import prova_estabilidade, resumir, rodar_ate_convergir
+from simrenda.motor import simular
+from simrenda.parametros import aplicar_duvida, duvida, estrutura
+from simrenda.politicas import Politica, grade, ordenar, recomendar
+NADA, CORTES = ('nao_fazer_nada', 'so_cortes_e_extra')
+_AMOSTRAS = ('n_triagem', 'n_min', 'n_max', 'lote', 'tol_prob', 'tol_reais', 'n_ese', 'n_credito')
+
+def limpar(x):
+    if isinstance(x, dict):
+        return {str(k): limpar(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple, np.ndarray)):
+        return [limpar(v) for v in x]
+    if isinstance(x, (bool, np.bool_)):
+        return bool(x)
+    if isinstance(x, (int, np.integer)):
+        return int(x)
+    if isinstance(x, (float, np.floating)):
+        return float(x) if np.isfinite(x) else None
+    return x
+
+def _opcoes(cfg, rapido, pedidas: dict) -> dict:
+    opcoes = estrutura(cfg, 'estudo')
+    if rapido:
+        opcoes.update(opcoes['rapido'])
+    opcoes.update({k: v for k, v in pedidas.items() if v is not None})
+    n_fixo = opcoes.get('n_fixo')
+    if n_fixo:
+        opcoes.update(n_min=n_fixo, n_max=n_fixo, lote=n_fixo, alvo_prova=min(opcoes['alvo_prova'], 2 * n_fixo))
+    return opcoes
+
+def _triagem(cfg, horizonte, semente, opcoes, progresso):
+    politicas = grade(cfg, horizonte)
+    progresso(f"triagem: {len(politicas)} políticas, N={opcoes['n_triagem']}")
+    resumos, amostras = ({}, {})
+    for p in politicas:
+        res = simular(cfg, p, opcoes['n_triagem'], semente, horizonte)
+        resumos[p.nome] = resumir(res)
+        amostras[p.nome] = {'meta_atingida': res.meta_atingida}
+    return ({p.nome: p for p in politicas}, resumos, amostras)
+
+def _referencias(cfg) -> dict:
+    opcoes = estrutura(cfg, 'grade_politicas')
+    return {NADA: Politica(), CORTES: Politica(plantoes_extras_mes=max(opcoes['extras']), corte_cartao_mes=max(opcoes['corte']))}
+
+def _elegivel(cfg, politica, outro) -> bool:
+    opcoes = estrutura(cfg, 'grade_politicas')
+    return politica.marketing_total in opcoes['marketing'] and politica.plantoes_extras_mes in opcoes['extras'] and (politica.corte_cartao_mes in opcoes['corte']) and (politica.mix in opcoes['mixes']) and (outro in (None, politica.outro_telemedicina))
+
+def _recomendador(cfg, finalistas, outro):
+    elegiveis = {k for k, p in finalistas.items() if _elegivel(cfg, p, outro)}
+
+    def escolher(resumos, limiar, amostras=None):
+        dentro = {k: v for k, v in resumos.items() if k in elegiveis}
+        return recomendar(dentro or resumos, limiar, amostras)
+    return escolher
+
+def _finalistas(cfg, politicas, resumos, limiares, top_k, outro=None) -> dict:
+    principal, secundario = limiares
+    nomes = ordenar(resumos, principal)[:top_k]
+    nomes.append(ordenar(resumos, secundario)[0])
+    escolhidas = [politicas[k] for k in dict.fromkeys(nomes)]
+    if duvida(cfg, 'escopo') == 'conjunto' and outro is not False:
+        variantes = [replace(p, outro_telemedicina=True) for p in escolhidas]
+        escolhidas = variantes if outro else escolhidas + variantes
+    final = _referencias(cfg)
+    usadas = set(final.values())
+    final.update({p.nome: p for p in escolhidas if p not in usadas})
+    return final
+
+def _rodar_final(cfg, finalistas, horizonte, semente, limiares, opcoes, progresso, outro=None):
+    progresso(f'final: {len(finalistas)} políticas')
+    recomendador = _recomendador(cfg, finalistas, outro)
+
+    def escolher(resumos):
+        return recomendador(resumos, limiares[0])['politica']
+    rodada = rodar_ate_convergir(cfg, finalistas, semente, horizonte, opcoes['n_min'], opcoes['n_max'], opcoes['lote'], opcoes['tol_prob'], opcoes['tol_reais'], escolher=escolher)
+    escolhas = [recomendador(rodada['resumos'], lim, rodada['amostras']) for lim in limiares]
+    rodada['recomendada'] = escolhas[0]['politica']
+    progresso(f"final: N*={rodada['n_estrela']} convergiu={rodada['convergiu']}; prova de estabilidade")
+    prova = prova_estabilidade(cfg, finalistas, rodada, semente, horizonte, opcoes['lote'], opcoes['alvo_prova'], escolher=escolher)
+    return (rodada, escolhas, prova)
+
+def _escolha(escolha, finalistas, resumos, limiar) -> dict:
+    nome = escolha['politica']
+    return {**escolha, 'limiar': limiar, 'campos': asdict(finalistas[nome]), 'resumo': resumos[nome]}
+
+def _fronteira(resumos) -> list:
+    return [{'politica': k, 'p_meta': r['p_meta']['valor'], 'p_ruina': r['p_ruina']['valor']} for k, r in resumos.items()]
+
+def _cronometrar(tempos, nome, funcao, *args):
+    inicio = time.perf_counter()
+    saida = funcao(*args)
+    tempos[nome] = round(time.perf_counter() - inicio, 2)
+    return saida
+
+def _analisar(cfg, rec, finalistas, triagem, rodada, horizonte, semente, opcoes, tempos, progresso) -> dict:
+    politica = finalistas[rec]
+    comum = (horizonte, semente, opcoes)
+    progresso('crédito do dia 25 e marketing')
+    saida = {'credito_dia25': _cronometrar(tempos, 'credito', analises.credito_dia25, cfg, {'recomendada': politica, NADA: finalistas[NADA]}, *comum)}
+    saida['marketing'] = _cronometrar(tempos, 'marketing', analises.marketing, cfg, politica, triagem, *comum)
+    progresso('"E se"')
+    saida['e_se'] = _cronometrar(tempos, 'e_se', analises.e_se, cfg, politica, *comum)
+    saida['tornado'] = analises.tornado_final(rodada['amostras'][rec], opcoes)
+    progresso('séries e curvas de renda')
+    series, renda = _cronometrar(tempos, 'series', analises.series_e_renda, cfg, politica, *comum)
+    saida.update(series=series, renda=renda)
+    return saida
+
+def executar(cfg, horizonte, semente, n_triagem=None, n_min=None, n_max=None, lote=None, tol_prob=None, tol_reais=None, n_fixo=None, escopo=None, progresso=print, rapido=False, n_ese=None, n_credito=None, outro=None) -> dict:
+    inicio = time.perf_counter()
+    if escopo is not None:
+        cfg = aplicar_duvida(cfg, 'escopo', escopo)
+    pedidas = dict(zip((*_AMOSTRAS, 'n_fixo'), (n_triagem, n_min, n_max, lote, tol_prob, tol_reais, n_ese, n_credito, n_fixo)))
+    opcoes = _opcoes(cfg, rapido, pedidas)
+    limiares = (duvida(cfg, 'ruina_maxima_aceita'), duvida(cfg, 'ruina_maxima_secundaria'))
+    tempos = {}
+    politicas, resumos, _ = _cronometrar(tempos, 'triagem', _triagem, cfg, horizonte, semente, opcoes, progresso)
+    finalistas = _finalistas(cfg, politicas, resumos, limiares, opcoes['top_k'], outro)
+    rodada, escolhas, prova = _cronometrar(tempos, 'final', _rodar_final, cfg, finalistas, horizonte, semente, limiares, opcoes, progresso, outro)
+    triagem = {k: {'campos': asdict(politicas[k]), 'resumo': r} for k, r in resumos.items()}
+    saida = {'meta': {'horizonte_meses': horizonte, 'semente': semente, 'escopo': duvida(cfg, 'escopo'), 'rapido': rapido, 'opcoes': {k: opcoes.get(k) for k in (*_AMOSTRAS, 'n_fixo')}}, 'triagem': triagem, 'final': {'politicas': {k: asdict(p) for k, p in finalistas.items()}, 'resumos': rodada['resumos']}, 'recomendada': _escolha(escolhas[0], finalistas, rodada['resumos'], limiares[0]), 'recomendada_5pct': _escolha(escolhas[1], finalistas, rodada['resumos'], limiares[1]), 'convergencia': {k: rodada[k] for k in ('n_estrela', 'convergiu', 'historico')}, 'prova_estabilidade': prova, 'fronteira': _fronteira(resumos), **_analisar(cfg, rodada['recomendada'], finalistas, triagem, rodada, horizonte, semente, opcoes, tempos, progresso)}
+    tempos['total'] = round(time.perf_counter() - inicio, 2)
+    saida['tempos_s'] = tempos
+    progresso(f"estudo concluído em {tempos['total']} s")
+    return limpar(saida)
+
+## simrenda/estudo_analises.py
+from dataclasses import replace
+from datetime import date
+import numpy as np
+from simrenda import credito
+from simrenda.calendario import construir_passos
+from simrenda.fase_mensal import Grade
+from simrenda.metricas import ic_diferenca_pareada, resumir, tornado
+from simrenda.motor import simular
+from simrenda.parametros import aplicar_duvida, aplicar_duvidas_numericas, duvida, estrutura, sortear_parametros, valor_fixo
+from simrenda.politicas import ordenar
+_DIAS_MES = 30
+_PRAZO_MAX_MESES = 600
+_CENTAVO = 0.01
+_CAIXA_FARTO = 1000000000000.0
+
+def _par_moda(cfg) -> dict:
+    par = sortear_parametros(cfg, 1, None, deterministico=True)
+    return aplicar_duvidas_numericas(cfg, par)
+
+def cet_instrumento(cfg, instrumento: str, valor: float) -> float:
+    par = _par_moda(cfg)
+    estado = credito.EstadoCredito.novo(1, duvida(cfg, 'ponte_modo'))
+    vencimento = _DIAS_MES if instrumento in ('ponte_outro_cartao', 'rotativo') else None
+    sobra = credito.tomar(estado, np.array([float(valor)]), instrumento, par, 0, np.array([True]), vencimento)
+    fluxo = []
+    for mes in range(1, _PRAZO_MAX_MESES + 1):
+        credito.acumular(estado, _DIAS_MES, par)
+        pago = float(credito.pagar(estado, np.array([_CAIXA_FARTO]), mes * _DIAS_MES)[0])
+        if pago > 0:
+            fluxo.append((mes * _DIAS_MES, pago))
+        if credito.divida_total(estado)[0] <= _CENTAVO:
+            break
+    return credito.cet_mensal(float(valor - sobra[0]), fluxo)
+
+def _media(x) -> dict:
+    x = np.asarray(x, float)
+    return {'media': x.mean(), 'p50': np.median(x), 'p95': np.percentile(x, 95)}
+
+def _linha_credito(cfg, politica, nome, horizonte, semente, opcoes) -> dict:
+    res = simular(cfg, replace(politica, credito_dia25=nome), opcoes['n_credito'], semente, horizonte)
+    resumo = resumir(res)
+    return {'credito': nome, 'custo_juros': _media(res.juros), 'cet_am': cet_instrumento(cfg, nome, opcoes['valor_cet']), 'p_ruina': resumo['p_ruina'], 'p_meta': resumo['p_meta'], 'divida_max': resumo['divida_max']}
+
+def credito_dia25(cfg, politicas: dict, horizonte, semente, opcoes) -> dict:
+    nomes = estrutura(cfg, 'grade_politicas')['creditos']
+    return {rotulo: {'politica': p.nome, 'opcoes': [_linha_credito(cfg, p, nome, horizonte, semente, opcoes) for nome in nomes]} for rotulo, p in politicas.items()}
+
+def _mix_para_marketing(cfg, politica, triagem: dict) -> str:
+    mixes = estrutura(cfg, 'mixes')
+
+    def aceita(mix):
+        return any((mixes['fracoes'][mix].get(f, 0) > 0 for f in mixes['aceitam_marketing']))
+    if aceita(politica.mix):
+        return politica.mix
+    candidatos = {k: v['resumo'] for k, v in triagem.items() if aceita(v['campos']['mix'])}
+    if not candidatos:
+        return None
+    melhor = ordenar(candidatos, duvida(cfg, 'ruina_maxima_aceita'))[0]
+    return triagem[melhor]['campos']['mix']
+
+def marketing(cfg, politica, triagem, horizonte, semente, opcoes) -> dict:
+    mix = _mix_para_marketing(cfg, politica, triagem)
+    saida = {'mix': mix, 'mix_trocado': mix != politica.mix, 'mix_recomendada': politica.mix, 'linhas': []}
+    if mix is None:
+        return saida
+    for valor in estrutura(cfg, 'grade_politicas')['marketing']:
+        res = simular(cfg, replace(politica, mix=mix, marketing_total=valor), opcoes['n_credito'], semente, horizonte)
+        resumo = resumir(res)
+        saida['linhas'].append({'marketing_total': valor, 'p_meta': resumo['p_meta'], 'p_ruina': resumo['p_ruina'], 'divida_max': resumo['divida_max'], 'renda_extra': resumo['renda_extra_30d_dia90'], 'gasto_medio': res.marketing_gasto.mean()})
+    return saida
+
+def _delta(novo, base) -> dict:
+    media, lo, hi = ic_diferenca_pareada(novo, base)
+    return {'valor': media, 'lo': lo, 'hi': hi}
+
+def _identico(a, b) -> bool:
+    return all((np.array_equal(getattr(a, c), getattr(b, c)) for c in ('meta_atingida', 'ruina', 'divida_max', 'posicao_final')))
+
+def e_se(cfg, politica, horizonte, semente, opcoes) -> list:
+    n = opcoes['n_ese']
+    base = simular(cfg, politica, n, semente, horizonte)
+    linhas = []
+    for chave, item in cfg['duvidas'].items():
+        for alternativa in item.get('alternativas', []):
+            res = simular(aplicar_duvida(cfg, chave, alternativa), politica, n, semente, horizonte)
+            linhas.append({'duvida': chave, 'descricao': item.get('descricao', ''), 'base': item['valor'], 'alternativa': alternativa, 'p_meta': res.meta_atingida.mean(), 'p_ruina': res.ruina.mean(), 'delta_p_meta': _delta(res.meta_atingida, base.meta_atingida), 'delta_p_ruina': _delta(res.ruina, base.ruina), 'sem_efeito': _identico(res, base)})
+    return linhas
+
+def tornado_final(amostra: dict, opcoes) -> list:
+    return tornado(amostra['par'], {'meta': amostra['meta_atingida'], 'ruina': amostra['ruina'], 'divida_max': amostra['divida_max']}, opcoes['tornado_top'])
+
+def _leque(matriz, percentis) -> dict:
+    valores = np.percentile(matriz, percentis, axis=0)
+    return {f'p{p}': np.round(v, 2) for p, v in zip(percentis, valores)}
+
+def _series(cfg, res, horizonte, opcoes) -> dict:
+    inicio = date.fromisoformat(valor_fixo(cfg, 'data_inicio'))
+    grade = Grade(cfg, construir_passos(inicio, horizonte))
+    dias = np.asarray(grade.dia)
+    quais = np.flatnonzero(dias < opcoes['dias_serie'])
+    pct = opcoes['percentis_serie']
+    saida = {'diaria': {'dia': dias[quais], 'data': [grade.datas[t].isoformat() for t in quais], 'caixa': _leque(res.caixa[:, quais], pct), 'divida': _leque(res.divida[:, quais], pct)}}
+    if horizonte > estrutura(cfg, 'estudo')['horizonte_leque_acima_de']:
+        saida['mensal'] = {'caixa': _leque(res.caixa_mensal, pct), 'divida': _leque(res.divida_mensal, pct), 'renda_extra': _leque(res.renda_extra_mensal, pct)}
+        quitacao = res.mes_quitacao[np.isfinite(res.mes_quitacao)]
+        saida['mes_quitacao'] = {'p50': np.median(quitacao) if quitacao.size else None, 'fracao_nunca': 1 - quitacao.size / res.mes_quitacao.size}
+    return saida
+
+def _renda(res, resumo, opcoes) -> dict:
+    versoes = {'estrita': res.renda_extra_30d_dia90, 'ampla': res.renda_extra_30d_dia90_ampla}
+    limiares = opcoes['limiares_renda']
+    fontes = {k: v.mean() for k, v in res.renda_por_fonte.items()}
+    total = sum(fontes.values())
+    return {'limiares': limiares, 'curva': {k: [(x >= v).mean() for v in limiares] for k, x in versoes.items()}, 'versoes': {k: _media(x) for k, x in versoes.items()}, 'por_fonte': {k: {'media_bruta': v, 'fracao': v / total if total else 0.0} for k, v in fontes.items()}, 'primeiro_real_por_fonte': resumo.get('primeiro_real_por_fonte', {})}
+
+def series_e_renda(cfg, politica, horizonte, semente, opcoes) -> tuple:
+    res = simular(cfg, politica, opcoes['n_credito'], semente, horizonte, guardar_series=True)
+    return (_series(cfg, res, horizonte, opcoes), _renda(res, resumir(res), opcoes))
+
+## simrenda/fase_mensal.py
+from datetime import date
+import numpy as np
+from simrenda import credito
+from simrenda.parametros import duvida, estrutura
+_MESES_ANO = 12
+_UM_DIA = np.timedelta64(1, 'D')
+
+class Grade:
+
+    def __init__(self, cfg, passos):
+        self.corte = estrutura(cfg, 'fase_mensal')['dia_corte']
+        self.inicio = passos.data_ini[0].astype(date)
+        self.diarios = int((passos.tipo == 'dia').sum())
+        linhas = [(t, t, passos.data_ini[t].astype(date)) for t in range(self.diarios)]
+        self._meses = {}
+        for p in range(self.diarios, len(passos.data_ini)):
+            primeiro = passos.data_ini[p].astype(date)
+            fim = passos.data_fim[p].astype(date)
+            self._meses[primeiro.year, primeiro.month] = len(linhas)
+            for d in (primeiro.replace(day=self.corte), fim):
+                linhas.append((p, (d - self.inicio).days, d))
+        passo, dia, datas = zip(*linhas)
+        self.passo = np.array(passo)
+        self.dia = np.array(dia)
+        self.datas = list(datas)
+
+    def __len__(self):
+        return len(self.datas)
+
+    def slot(self, d, nominal, obrigacao):
+        if (nominal - self.inicio).days < self.diarios:
+            t = (d - self.inicio).days
+            if t < self.diarios:
+                return t if t >= 0 else None
+            nominal = d
+        base = self._meses.get((nominal.year, nominal.month))
+        if base is None:
+            return None
+        return base + int(not (obrigacao and nominal.day <= self.corte))
+
+    def slot_do_dia(self, dia, obrigacao=False):
+        d = date.fromordinal(self.inicio.toordinal() + int(dia))
+        return self.slot(d, d, obrigacao)
+
+    def abre_mes(self, t):
+        return t >= self.diarios and (t - self.diarios) % 2 == 0
+
+def passo_do_mes(passos, m):
+    i = np.searchsorted(passos.indice_mes, m)
+    return int(min(i, len(passos.indice_mes) - 1))
+
+def indice_mensal(passos, macro, indice):
+    meses = range(1, int(passos.indice_mes[-1]) + 1)
+    quais = [passo_do_mes(passos, m) for m in meses]
+    if indice == 'ipca':
+        return macro.indice_precos[:, quais].T
+    if indice != 'igpm':
+        raise ValueError(f'aluguel_indice inválido: {indice}')
+    fatores = 1 + macro.igpm_m[:, quais].T
+    uns = np.ones((1, fatores.shape[1]))
+    return np.cumprod(np.vstack([uns, fatores[:-1]]), axis=0)
+
+def fator_aluguel(cfg, passos, macro):
+    indice = indice_mensal(passos, macro, duvida(cfg, 'aluguel_indice'))
+    inicio = passos.data_ini[0].astype(date)
+    aniversario = duvida(cfg, 'aluguel_mes_reajuste')
+    fator = np.ones_like(indice)
+    atual = fator[0]
+    for i in range(len(indice)):
+        calendario = (inicio.month - 1 + i) % _MESES_ANO + 1
+        if i >= _MESES_ANO and calendario == aniversario:
+            atual = indice[i]
+        fator[i] = atual
+    return fator
+
+def par_credito(par, macro, p):
+    delta = par['repasse_selic'] * macro.selic_delta_m[:, p]
+    taxas = {k: np.maximum(par[k] + delta, 0) for k in credito.INSTRUMENTOS if k in par}
+    return {**par, **taxas}
+
+def dias_de_fatura(grade, nominais, ajustadas):
+    saida = []
+    for nominal, ajustada in zip(nominais, ajustadas):
+        diario = (nominal - grade.inicio).days < grade.diarios
+        d = ajustada if diario else nominal.replace(day=grade.corte)
+        saida.append((d - grade.inicio).days)
+    return np.array(saida)
+
+## simrenda/fontes.py
+import calendar
+import numpy as np
+from .fontes_assinatura import passo_assinatura
+from .fontes_estado import DIAS_MES, FONTE_ORIGEM, FONTES, FONTES_FILA, FONTES_META, SEMANAS_MES, EstadoFontes, Lancamentos, contagem, criar_estado, receitas_ate, receitas_do_dia
+__all__ = ['DIAS_MES', 'FONTES', 'FONTES_META', 'FONTE_ORIGEM', 'SEMANAS_MES', 'EstadoFontes', 'Lancamentos', 'criar_estado', 'horas_livres', 'passo_semana', 'plantao_extra', 'receitas_ate', 'receitas_do_dia', 'valor_a_entregar']
+_DIAS_OCUPACAO_INICIAL = 28
+
+def horas_livres(horas_plantao_semana, horas_extra_semana, fator_saude, par: dict) -> np.ndarray:
+    sobra = par['teto_horas_semana'] - horas_plantao_semana - horas_extra_semana
+    return np.maximum(sobra, 0.0) * fator_saude
+
+def _valor_pericia(estado: EstadoFontes, quantos, par: dict) -> np.ndarray:
+    inicial = estado.cte['pericia']
+    antigas = np.minimum(quantos, inicial['quantidade'])
+    return antigas * inicial['honorario'] + (quantos - antigas) * par['pericia_honorario_futuro']
+
+def valor_a_entregar(estado: EstadoFontes, fonte: str) -> np.ndarray:
+    if fonte == 'pericia':
+        return estado.contratado[fonte] - estado.pericia_entregue
+    fila = estado.filas[fonte]
+    return (fila.assinados - fila.concluidos()) * estado.valor_final[fonte]
+
+def _assinar(estado: EstadoFontes, fonte: str, dia: float, par: dict, agendado: dict) -> None:
+    parcelas = estado.cte[f'{fonte}_parcelas']
+    for fechou, quantos in estado.fechamentos[fonte].retirar(dia):
+        valor = quantos * par[f'{fonte}_ticket']
+        estado.filas[fonte].assinados += quantos
+        estado.contratado[fonte] += valor
+        sinal = valor * parcelas['assinatura']
+        estado.receitas[fonte].agendar(fechou + par['at_recebimento_dias'], sinal, minimo=dia)
+        agendado[fonte] += sinal
+
+def _pericia_novas(estado: EstadoFontes, dia: float, semanas: float, par: dict, rng: np.random.Generator) -> None:
+    u = rng.random((estado.n, 2))
+    novas = contagem(estado, u[:, 0], par['pericia_nomeacoes_mes'] * semanas / SEMANAS_MES)
+    estado.filas['pericia'].assinados += novas
+    estado.contratado['pericia'] += novas * par['pericia_honorario_futuro']
+    if estado.deterministico:
+        return
+    anos = semanas / (12 * SEMANAS_MES)
+    p = 1.0 - (1.0 - estado.cte['pericia_parada_p']) ** anos
+    para = (u[:, 1] < p) & (dia >= estado.parada_ate)
+    fim = dia + par['pericia_parada_meses'] * DIAS_MES
+    estado.parada_ate = np.where(para, fim, estado.parada_ate)
+
+def _pagar_final(estado: EstadoFontes, fonte: str, antes: np.ndarray, dia: float, par: dict) -> np.ndarray:
+    depois = estado.filas[fonte].concluidos()
+    feitos = depois - antes
+    if fonte == 'pericia':
+        valor = _valor_pericia(estado, depois, par) - _valor_pericia(estado, antes, par)
+        estado.pericia_entregue += valor
+        prazo = par['pericia_pagamento_meses'] * DIAS_MES
+    else:
+        valor = feitos * estado.valor_final[fonte]
+        prazo = par['at_recebimento_dias']
+    estado.receitas[fonte].agendar(dia + prazo, valor)
+    return valor
+
+def _entregar(estado: EstadoFontes, dia: float, horas: np.ndarray, par: dict, agendado: dict, usadas: dict) -> tuple:
+    analises = np.zeros(estado.n)
+    for fonte in FONTES_FILA:
+        fila = estado.filas[fonte]
+        antes = fila.concluidos()
+        gasto = np.minimum(horas, fila.horas_pendentes())
+        fila.entregues_h += gasto
+        horas = horas - gasto
+        usadas[fonte] += gasto
+        agendado[fonte] += _pagar_final(estado, fonte, antes, dia, par)
+        if fonte == 'viab':
+            analises = fila.concluidos() - antes
+    return (np.maximum(horas, 0.0), analises)
+
+def _prospectar_at(estado: EstadoFontes, dia: float, horas: np.ndarray, verba: float, par: dict, rng: np.random.Generator, analises: np.ndarray, rng_viab: np.random.Generator):
+    u = rng.random((estado.n, 3))
+    u_viab = rng_viab.random((estado.n, 2))
+    leads = verba / par['pago_cpc'] * par['pago_clique_lead']
+    atendidos = np.minimum(leads, horas / par['pago_horas_por_lead'])
+    prospeccao = np.maximum(horas - atendidos * par['pago_horas_por_lead'], 0.0)
+    contatos = prospeccao * par['at_contatos_por_hora']
+    reunioes = contagem(estado, u[:, 0], contatos * par['at_contato_reuniao']) + contagem(estado, u[:, 1], atendidos * par['pago_lead_reuniao'])
+    contratos = contagem(estado, u[:, 2], reunioes * par['at_reuniao_contrato'])
+    estado.fechamentos['at'].agendar(dia + par['at_ciclo_dias'], contratos)
+    novas = contagem(estado, u_viab[:, 0], reunioes * par['viab_reuniao_analise'])
+    estado.filas['viab'].assinados += novas
+    estado.contratado['viab'] += novas * par['viab_preco']
+    viram_at = contagem(estado, u_viab[:, 1], analises * par['viab_analise_at'])
+    estado.fechamentos['at'].agendar(dia + par['viab_analise_at_dias'], viram_at)
+    return leads
+
+def _prospectar_dev(estado: EstadoFontes, dia: float, horas: np.ndarray, verba: float, par: dict, rng: np.random.Generator):
+    u = rng.random(estado.n)
+    pagos = verba / par['dev_pago_custo_lead']
+    leads = horas * par['dev_leads_por_hora'] + pagos
+    contratos = contagem(estado, u, leads * par['dev_lead_contrato'])
+    estado.fechamentos['dev'].agendar(dia + par['dev_ciclo_dias'], contratos)
+    return pagos
+
+def _horista(estado: EstadoFontes, fonte: str, dia: float, semanas: float, horas_semana: np.ndarray, par: dict, pede) -> tuple:
+    inicio = estado.inicio_dia[fonte]
+    pediu = np.isinf(inicio) & pede
+    inicio[:] = np.where(pediu, dia, inicio)
+    pronto = inicio + par['tele_cadastro_dias']
+    ativo = estado.aceite[fonte] & (dia >= pronto)
+    horas = horas_semana * semanas * ativo
+    ocupacao = np.where(dia < pronto + _DIAS_OCUPACAO_INICIAL, par['tele_ocupacao_inicial'], par['tele_ocupacao_depois'])
+    receita = horas * ocupacao * par['tele_valor_hora']
+    data = estado.data(dia)
+    fim_mes = dia + calendar.monthrange(data.year, data.month)[1] - data.day
+    estado.receitas[fonte].agendar(int(fim_mes) + par['tele_recebimento_dias'], receita)
+    return (receita, horas)
+
+def passo_semana(estado: EstadoFontes, dia: float, semanas: float, horas_livres: np.ndarray, fracoes_mix: dict, verba_marketing: dict, par: dict, rngs: dict, outro_horas: np.ndarray) -> dict:
+    if sum(fracoes_mix.values()) > 1.0 + 1e-09:
+        raise ValueError('frações do mix somam mais que 1')
+    agendado, usadas, custo, leads = ({k: np.zeros(estado.n) for k in FONTES} for _ in range(4))
+    for fonte in ('at', 'dev'):
+        _assinar(estado, fonte, dia, par, agendado)
+    _pericia_novas(estado, dia, semanas, par, rngs['pericia'])
+    sobra, analises = _entregar(estado, dia, horas_livres * semanas, par, agendado, usadas)
+    parte = {k: sobra * fracoes_mix.get(k, 0.0) for k in FONTES}
+    verba = {k: np.broadcast_to(verba_marketing.get(k, 0.0), (estado.n,)) for k in FONTES}
+    for fonte in ('at', 'viab', 'dev'):
+        usadas[fonte] += parte[fonte]
+        custo[fonte] += verba[fonte]
+        estado.gasto_marketing[fonte] += verba[fonte]
+    leads['at'] += _prospectar_at(estado, dia, parte['at'] + parte['viab'], verba['at'] + verba['viab'], par, rngs['at'], analises, rngs['viab'])
+    leads['dev'] += _prospectar_dev(estado, dia, parte['dev'], verba['dev'], par, rngs['dev'])
+    for fonte in ('at', 'dev'):
+        estado.leads_pagos[fonte] += leads[fonte]
+    tele_h = parte['tele'] / semanas
+    outro_h = np.clip(outro_horas, 0.0, estado.cte['outro_h_max'])
+    pede_tele = fracoes_mix.get('tele', 0.0) > 0
+    for fonte, horas, pede in (('tele', tele_h, pede_tele), ('outro_tele', outro_h, outro_h > 0)):
+        agendado[fonte], usadas[fonte] = _horista(estado, fonte, dia, semanas, horas, par, pede)
+    saida = {k: Lancamentos(agendado[k], usadas[k], custo[k], leads[k]) for k in FONTES}
+    for fonte in ('prod', 'prep'):
+        saida[fonte] = passo_assinatura(estado, fonte, dia, semanas, parte[fonte], verba[fonte], par, rngs[fonte])
+    return saida
+
+def plantao_extra(estado: EstadoFontes, pedidos: int, dia_pagamento: float, par: dict, rng: np.random.Generator, capaz=True) -> np.ndarray:
+    tabela = estado.cte['plantao']
+    maximo = max(tabela['opcoes_por_mes'])
+    if not 0 <= pedidos <= maximo:
+        raise ValueError(f'pedidos fora de 0..{maximo}')
+    u = rng.random((estado.n, maximo))[:, :pedidos]
+    if estado.deterministico:
+        feitos = pedidos * par['plantao_extra_disponivel']
+    else:
+        feitos = (u < par['plantao_extra_disponivel'][:, None]).sum(axis=1)
+    feitos = feitos * capaz
+    estado.receitas['extra'].agendar(dia_pagamento, feitos * tabela['valor'])
+    return feitos * float(tabela['horas'])
+
+## simrenda/fontes_assinatura.py
+import numpy as np
+from .fontes_estado import DIAS_MES, SEMANAS_MES, EstadoFontes, Lancamentos, contagem
+from .tributos import custo_gateway
+
+def _lancar(estado: EstadoFontes, fonte: str, dia: float, horas: np.ndarray, par: dict) -> np.ndarray:
+    falta = np.maximum(par[f'{fonte}_horas_lancamento'] - estado.horas_lancamento[fonte], 0.0)
+    usadas = np.minimum(horas, falta)
+    estado.horas_lancamento[fonte] += usadas
+    meses = par[f'{fonte}_pronto_meses']
+    if fonte == 'prod':
+        meses = meses + par['prod_atraso_regulatorio'] * par['prod_atraso_regulatorio_meses']
+    pronto = np.isinf(estado.pronto_dia[fonte])
+    pronto &= dia + 1e-06 >= meses * DIAS_MES
+    pronto &= estado.horas_lancamento[fonte] + 1e-06 >= par[f'{fonte}_horas_lancamento']
+    estado.pronto_dia[fonte] = np.where(pronto, dia, estado.pronto_dia[fonte])
+    return usadas
+
+def _preco(estado: EstadoFontes, fonte: str, meses: np.ndarray):
+    if fonte == 'prep':
+        return estado.cte['prep_preco']
+    tabela = estado.cte['prod_preco']
+    inicial = meses < tabela['meses_iniciais'] - 1e-06
+    return np.where(inicial, tabela['valor_inicial'], tabela['valor'])
+
+def passo_assinatura(estado: EstadoFontes, fonte: str, dia: float, semanas: float, horas: np.ndarray, verba: float, par: dict, rng: np.random.Generator) -> Lancamentos:
+    u = rng.random((estado.n, 2))
+    usadas = _lancar(estado, fonte, dia, horas, par)
+    ativo = estado.pronto_dia[fonte] <= dia
+    fracao = semanas / SEMANAS_MES
+    meses = np.where(ativo, dia - estado.pronto_dia[fonte], 0.0) / DIAS_MES
+    rampa = np.minimum((meses + fracao) / par[f'{fonte}_rampa_meses'], 1.0)
+    gasto = verba * ativo
+    vende = ativo & ~estado.receita_zero[fonte]
+    organicos = contagem(estado, u[:, 0], par[f'{fonte}_organicos_mes'] * rampa * fracao * vende)
+    pagos = contagem(estado, u[:, 1], gasto / par[f'{fonte}_cac'] * vende)
+    sobram = (1.0 - par[f'{fonte}_churn_mes']) ** fracao
+    estado.assinantes[fonte] = estado.assinantes[fonte] * sobram + organicos + pagos
+    receita = estado.assinantes[fonte] * _preco(estado, fonte, meses) * fracao
+    estado.receitas[fonte].agendar(np.floor(dia), receita)
+    estado.leads_pagos[fonte] += pagos
+    estado.gasto_marketing[fonte] += gasto
+    return Lancamentos(receita, usadas, gasto + custo_gateway(receita, par), pagos)
+
+## simrenda/fontes_estado.py
+from dataclasses import dataclass
+from datetime import date, timedelta
+import numpy as np
+from .distribuicoes import poisson_inversa
+from .parametros import estrutura, valor_fixo
+SEMANAS_MES = 4.345
+DIAS_SEMANA = 7
+DIAS_MES = SEMANAS_MES * DIAS_SEMANA
+FONTES = ('tele', 'outro_tele', 'extra', 'pericia', 'viab', 'at', 'dev', 'prod', 'prep')
+FONTES_META = ('tele', 'dev', 'at', 'viab')
+FONTE_ORIGEM = {'tele': 'servico', 'outro_tele': 'servico', 'extra': 'servico', 'pericia': 'servico', 'viab': 'servico', 'at': 'servico', 'dev': 'dev', 'prod': 'assinatura', 'prep': 'assinatura'}
+FONTES_FILA = ('pericia', 'viab', 'at', 'dev')
+_K_MAX = 200
+_EPS = 1e-06
+
+class Agenda:
+
+    def __init__(self, n: int):
+        self.n = n
+        self.dias: dict = {}
+
+    def agendar(self, dia, valor, minimo: float=0) -> None:
+        valor = np.broadcast_to(np.asarray(valor, dtype=float), (self.n,))
+        idx = np.flatnonzero(valor)
+        if not idx.size:
+            return
+        dia = np.broadcast_to(np.asarray(dia, dtype=float), (self.n,))
+        alvo = np.ceil(np.maximum(dia[idx], minimo) - _EPS).astype(int)
+        unicos, inverso = np.unique(alvo, return_inverse=True)
+        blocos = np.zeros((unicos.size, self.n))
+        blocos[inverso, idx] = valor[idx]
+        for d, bloco in zip(unicos.tolist(), blocos):
+            self.dias[d] = self.dias.get(d, 0) + bloco
+
+    def retirar(self, ate: float) -> list:
+        vencidos = sorted((d for d in self.dias if d <= ate + _EPS))
+        return [(d, self.dias.pop(d)) for d in vencidos]
+
+    def pendente(self) -> np.ndarray:
+        return sum(self.dias.values(), np.zeros(self.n))
+
+@dataclass
+class Fila:
+    horas_contrato: np.ndarray
+    assinados: np.ndarray
+    entregues_h: np.ndarray
+
+    def concluidos(self) -> np.ndarray:
+        feitos = np.floor(self.entregues_h / self.horas_contrato + _EPS)
+        return np.minimum(feitos, self.assinados)
+
+    def horas_pendentes(self) -> np.ndarray:
+        total = self.assinados * self.horas_contrato
+        return np.maximum(total - self.entregues_h, 0.0)
+
+@dataclass
+class EstadoFontes:
+    n: int
+    deterministico: bool
+    cte: dict
+    aceite: dict
+    inicio_dia: dict
+    filas: dict
+    receitas: dict
+    fechamentos: dict
+    contratado: dict
+    assinantes: dict
+    horas_lancamento: dict
+    pronto_dia: dict
+    receita_zero: dict
+    primeiro_real_dia: dict
+    leads_pagos: dict
+    gasto_marketing: dict
+    parada_ate: np.ndarray
+    pericia_entregue: np.ndarray
+    valor_final: dict
+
+    def data(self, dia: float) -> date:
+        return self.cte['data_inicio'] + timedelta(days=int(dia))
+
+@dataclass
+class Lancamentos:
+    receita_agendada: np.ndarray
+    horas_usadas: np.ndarray
+    custo: np.ndarray
+    leads_pagos: np.ndarray
+
+def contagem(estado: EstadoFontes, u: np.ndarray, taxa) -> np.ndarray:
+    if estado.deterministico:
+        return np.broadcast_to(taxa, (estado.n,)).astype(float)
+    maior = float(np.max(taxa, initial=0.0))
+    k_max = min(int(maior + 8 * np.sqrt(maior)) + 10, _K_MAX)
+    return poisson_inversa(u, taxa, k_max).astype(float)
+
+def _constantes(cfg: dict) -> dict:
+    return {'data_inicio': date.fromisoformat(cfg['meta']['data_inicio']), 'at_parcelas': estrutura(cfg, 'at_parcelas'), 'dev_parcelas': estrutura(cfg, 'dev_parcelas'), 'pericia': estrutura(cfg, 'pericia_nomeacoes_iniciais'), 'pericia_parada_p': cfg['parametros']['pericia_parada_prob_aa']['valores']['p'], 'plantao': estrutura(cfg, 'extra_plantao'), 'prod_preco': estrutura(cfg, 'prod_preco'), 'prep_preco': valor_fixo(cfg, 'prep_preco'), 'outro_h_max': valor_fixo(cfg, 'outro_tele_horas_semana_max'), 'tele_aceite_p': cfg['parametros']['tele_aceite']['valores']['p']}
+
+def _valor_final(par: dict, cte: dict) -> dict:
+    return {'viab': par['viab_preco'], 'at': par['at_ticket'] * cte['at_parcelas']['entrega'], 'dev': par['dev_ticket'] * cte['dev_parcelas']['entrega']}
+
+def _filas(par: dict, n: int, iniciais: float) -> dict:
+    horas = {'pericia': par['pericia_horas'], 'viab': par['viab_horas'], 'at': par['at_horas'], 'dev': par['dev_ticket'] / par['dev_hora_efetiva']}
+    return {k: Fila(np.maximum(h, _EPS), np.full(n, float(iniciais) if k == 'pericia' else 0.0), np.zeros(n)) for k, h in horas.items()}
+
+def criar_estado(cfg: dict, par: dict, n: int, rngs: dict, deterministico: bool=False) -> EstadoFontes:
+    cte = _constantes(cfg)
+    u_outro = rngs['outro_tele'].random(n)
+    zero = {k: rngs[k].random(n) < par[f'{k}_receita_zero'] for k in ('prod', 'prep')}
+    if deterministico:
+        u_outro = np.zeros(n)
+        zero = {k: np.zeros(n, dtype=bool) for k in zero}
+    iniciais = cte['pericia']['quantidade']
+
+    def vetores(chaves, valor=0.0):
+        return {k: np.full(n, valor) for k in chaves}
+    estado = EstadoFontes(n=n, deterministico=deterministico, cte=cte, aceite={'tele': np.asarray(par['tele_aceite']) > 0.5, 'outro_tele': u_outro < cte['tele_aceite_p']}, inicio_dia=vetores(('tele', 'outro_tele'), np.inf), filas=_filas(par, n, iniciais), receitas={k: Agenda(n) for k in FONTES}, fechamentos={k: Agenda(n) for k in ('at', 'dev')}, contratado=vetores(FONTES_FILA), assinantes=vetores(('prod', 'prep')), horas_lancamento=vetores(('prod', 'prep')), pronto_dia=vetores(('prod', 'prep'), np.inf), receita_zero=zero, primeiro_real_dia=vetores(FONTES, np.inf), leads_pagos=vetores(FONTES), gasto_marketing=vetores(FONTES), parada_ate=np.zeros(n), pericia_entregue=np.zeros(n), valor_final=_valor_final(par, cte))
+    estado.contratado['pericia'] += iniciais * cte['pericia']['honorario']
+    return estado
+
+def receitas_ate(estado: EstadoFontes, dia_fim: float) -> dict:
+    saida = {}
+    for fonte, agenda in estado.receitas.items():
+        total = np.zeros(estado.n)
+        for dia, valor in agenda.retirar(dia_fim):
+            if fonte == 'pericia':
+                retido = dia < estado.parada_ate
+                retido &= dia_fim < estado.parada_ate
+                agenda.agendar(estado.parada_ate, valor * retido)
+                valor = valor * ~retido
+            primeiro = estado.primeiro_real_dia[fonte]
+            primeiro[:] = np.where(valor > 0, np.minimum(primeiro, dia), primeiro)
+            total += valor
+        saida[fonte] = total
+    return saida
+
+def receitas_do_dia(estado: EstadoFontes, dia: int) -> dict:
+    return receitas_ate(estado, dia)
+
+## simrenda/integracao.py
+from types import SimpleNamespace
+import numpy as np
+from simrenda import agenda as agenda_mod
+from simrenda import credito, fontes
+from simrenda.pagamentos import Saude, indice_de_vencimento, lancar_tributo, somar_meses
+from simrenda.metricas_motor import fontes_da_meta
+from simrenda.parametros import duvida, estrutura, valor_fixo
+from simrenda.politicas import validar
+from simrenda.tributos import custo_gateway, tributo_renda_extra
+_ASSINATURAS = ('prod', 'prep')
+_MESES_ANO = 12
+
+class Integracao:
+
+    def __init__(self, ctx, horizonte, deterministico):
+        cfg, n = (ctx.cfg, len(ctx.razao.caixa))
+        self.fracoes = validar(ctx.politica, cfg, horizonte)
+        self.n = n
+        self.grade = ctx.grade
+        self.datas = self.grade.datas
+        dias = len(self.grade)
+        self.saude = Saude(cfg, ctx.par, n, self.grade, deterministico)
+        self.fontes = fontes.criar_estado(cfg, ctx.par, n, ctx.rng, deterministico)
+        self.receitas, self.tributos, self.competencia = ({k: np.zeros((n, dias), order='F') for k in fontes.FONTES} for _ in range(3))
+        self.marketing, self.custos, self.liberar = (np.zeros((n, dias), order='F') for _ in range(3))
+        self.verba = {k: np.zeros(n) for k in fontes.FONTES}
+        self.horas_max, self.horas_projeto = (np.zeros(n), np.zeros(n))
+        self._ler_constantes(cfg, ctx)
+
+    def _ler_constantes(self, cfg, ctx):
+        self.fontes_meta = fontes_da_meta(cfg)
+        self.passo = valor_fixo(cfg, 'passo_demanda_dias')
+        self.semanas_extra = estrutura(cfg, 'plantao_extra_semanas_do_mes')['semanas']
+        self.horas_base = ctx.par['plantao_base_horas_mes'] / fontes.SEMANAS_MES
+        self.rbt12 = _MESES_ANO * ctx.par['rbt12_inicial_bruto_mes']
+        self.outro_max = valor_fixo(cfg, 'outro_tele_horas_semana_max')
+        self.usa_outro = ctx.politica.outro_telemedicina and duvida(cfg, 'escopo') != 'individual'
+        janela = estrutura(cfg, 'marketing_janela_dias')
+        self.janela_mkt = (janela['inicio'], janela['fim'])
+        aceitam = estrutura(cfg, 'mixes')['aceitam_marketing']
+        partes = {k: v for k, v in self.fracoes.items() if k in aceitam}
+        total = sum(partes.values())
+        self.partes_mkt = {k: v / total for k, v in partes.items()}
+
+    def __call__(self, ctx, t):
+        if t < self.grade.diarios:
+            self._dia(ctx, t)
+        elif not self.grade.abre_mes(t):
+            self._mes(ctx, t)
+
+    def _dia(self, ctx, t):
+        self.saude.atualizar(t, t, 1, ctx.rng)
+        self.saude.plantao_base(ctx.agenda, t)
+        self.saude.inesperados(ctx.agenda, t, 1, ctx.rng)
+        if self.liberar[:, t].any():
+            credito.liberar_limite(ctx.razao.credito, self.liberar[:, t])
+        self._anunciar(ctx, t)
+        if t % self.passo == 0:
+            extra = self._plantao_extra(ctx, t)
+            self._demanda(ctx, t, t, 1.0, extra)
+        self._receber(ctx, t, t)
+
+    def _mes(self, ctx, t):
+        inicio = int(self.grade.dia[t - 1]) - self.grade.corte + 1
+        dias = int(self.grade.dia[t]) - inicio + 1
+        semanas = dias / self.passo
+        self.saude.atualizar(t, inicio, dias, ctx.rng)
+        self.saude.plantao_base(ctx.agenda, t)
+        self.saude.inesperados(ctx.agenda, t, dias, ctx.rng)
+        if self.liberar[:, t - 1:t + 1].any():
+            credito.liberar_limite(ctx.razao.credito, self.liberar[:, t - 1:t + 1].sum(axis=1))
+        extra = self._extra(ctx, t, ctx.politica.plantoes_extras_mes)
+        self._demanda(ctx, t, inicio, semanas, extra / semanas)
+        self._receber(ctx, t, int(self.grade.dia[t]))
+
+    def _anunciar(self, ctx, t):
+        inicio, fim = self.janela_mkt
+        total = ctx.politica.marketing_total
+        if not total or not inicio <= t <= fim:
+            return
+        diario = total / (fim - inicio + 1)
+        pedido = {k: np.full(self.n, diario * p) for k, p in self.partes_mkt.items()}
+        for k in _ASSINATURAS:
+            if k in pedido:
+                pedido[k] = pedido[k] * (self.fontes.pronto_dia[k] <= t)
+        soma = sum(pedido.values())
+        gasto = soma - credito.usar_limite(ctx.razao.credito, soma, ctx.par)
+        cabe = np.divide(gasto, soma, out=np.zeros(self.n), where=soma > 0)
+        for k, valor in pedido.items():
+            self.verba[k] += valor * cabe
+        self.marketing[:, t] = gasto
+        self._faturar(ctx, t, gasto)
+
+    def _faturar(self, ctx, t, gasto):
+        d = self.datas[t]
+        fecha = int(ctx.par['cartao_dia_fechamento'][0])
+        ano, mes = somar_meses(d, int(d.day > fecha))
+        dia = duvida(ctx.cfg, 'vencimentos')['fatura_cartao']
+        alvo = indice_de_vencimento(ctx.cfg, self.grade.inicio, ano, mes, dia)
+        alvo = self.grade.slot_do_dia(alvo, obrigacao=True)
+        if alvo is not None:
+            ctx.agenda.marketing[:, alvo] += gasto
+            self.liberar[:, alvo] += gasto
+
+    def _outro_horas(self, ctx, t):
+        mes = int(ctx.passos.indice_mes[self.grade.passo[t]])
+        if not self.usa_outro or mes == 1:
+            return np.zeros(self.n)
+        visao = SimpleNamespace(cfg=ctx.cfg, par=ctx.par, n=self.n)
+        empregada = agenda_mod._outro_empregada(visao, mes)
+        return self.outro_max * (1.0 - empregada)
+
+    def _plantao_extra(self, ctx, t):
+        semana = (self.datas[t].day - 1) // self.passo
+        if semana not in self.semanas_extra[:ctx.politica.plantoes_extras_mes]:
+            return np.zeros(self.n)
+        return self._extra(ctx, t, 1)
+
+    def _extra(self, ctx, t, pedidos):
+        ano, mes = somar_meses(self.datas[t], duvida(ctx.cfg, 'plantao_defasagem_meses'))
+        dia = duvida(ctx.cfg, 'plantao_dia_pagamento')
+        pagamento = indice_de_vencimento(ctx.cfg, self.grade.inicio, ano, mes, dia)
+        return fontes.plantao_extra(self.fontes, pedidos, pagamento, ctx.par, ctx.rng['extra'], capaz=self.saude.estado.fator_saude >= 1.0)
+
+    def _demanda(self, ctx, t, dia, semanas, extra):
+        fator = self.saude.estado.fator_saude
+        livres = fontes.horas_livres(self.horas_base, extra, fator, ctx.par)
+        saida = fontes.passo_semana(self.fontes, dia, semanas, livres, self.fracoes, self.verba, ctx.par, ctx.rng, self._outro_horas(ctx, t))
+        self.verba = {k: np.zeros(self.n) for k in fontes.FONTES}
+        projeto = sum((v.horas_usadas for k, v in saida.items() if k not in ('outro_tele', 'extra')))
+        total = self.horas_base * fator + extra + projeto / semanas
+        self.saude.horas_semana = total
+        self.horas_projeto += projeto
+        self.horas_max = np.maximum(self.horas_max, total)
+        for k, lanc in saida.items():
+            self.competencia[k][:, t] += lanc.receita_agendada
+        for k in _ASSINATURAS:
+            taxa = custo_gateway(saida[k].receita_agendada, ctx.par)
+            self.custos[:, t] += taxa
+            ctx.agenda.outros[:, t] += taxa
+
+    def _receber(self, ctx, t, dia):
+        recebidos = fontes.receitas_ate(self.fontes, dia)
+        recebidos['extra'] = self.saude.pagar('extra', t, recebidos['extra'])
+        tributo_dia = np.zeros(self.n)
+        for fonte, valor in recebidos.items():
+            if not valor.any():
+                continue
+            tributo = tributo_renda_extra(valor, self.rbt12, fontes.FONTE_ORIGEM[fonte], ctx.par)
+            self.receitas[fonte][:, t] = valor
+            self.tributos[fonte][:, t] = tributo
+            tributo_dia += tributo
+            ctx.agenda.renda_outras[:, t] += valor
+        if tributo_dia.any():
+            lancar_tributo(ctx.cfg, ctx.par, ctx.agenda, self.grade, t, tributo_dia)
+
+## simrenda/macro.py
+from dataclasses import dataclass
+import numpy as np
+from simrenda.distribuicoes import _normal_cdf, _normal_ppf, amostrar_u
+from simrenda.parametros import valor_fixo
+_VARIAVEIS = ('ipca', 'selic', 'cambio', 'igpm')
+_ANO_BASE = 2026
+_ULTIMO_ANO_FOCUS = 2029
+_MES_BASE = np.datetime64(f'{_ANO_BASE}-12')
+_N_ANOS = 12
+_N_MESES = 12 * (_N_ANOS - 1) + 1
+_U_MIN = 1e-12
+_cdf = np.vectorize(_normal_cdf, otypes=[float])
+
+@dataclass(frozen=True)
+class Macro:
+    ipca_m: np.ndarray
+    selic_m: np.ndarray
+    selic_aa: np.ndarray
+    selic_delta_m: np.ndarray
+    cambio: np.ndarray
+    cambio_tendencia: np.ndarray
+    igpm_m: np.ndarray
+    indice_precos: np.ndarray
+
+def _spec(cfg, var, ano):
+    return cfg['parametros'][f'macro_{var}_{min(ano, _ULTIMO_ANO_FOCUS)}']
+
+def _escore_2026(spec, valor):
+    v = spec['valores']
+    bordas = (np.array([v['min'], v['max']]) - v['mediana']) / v['dp']
+    baixo, alto = _cdf(bordas)
+    posto = _cdf((valor - v['mediana']) / v['dp'])
+    u = (posto - baixo) / (alto - baixo)
+    return _normal_ppf(np.clip(u, _U_MIN, 1 - _U_MIN))
+
+def _inovacoes(cfg, n, rng):
+    forma = (_N_ANOS, n)
+    if rng is None:
+        return {var: np.zeros(forma) for var in _VARIAVEIS}
+
+    def normal():
+        return _normal_ppf(np.clip(rng.random(forma), _U_MIN, 1 - _U_MIN))
+    fator = normal()
+    saida = {}
+    for var in _VARIAVEIS:
+        carga = _spec(cfg, var, _ANO_BASE)['cargas'].get('macro', 0.0)
+        saida[var] = carga * fator + np.sqrt(1 - carga ** 2) * normal()
+    return saida
+
+def _anuais(cfg, var, inicial, inovacao, rho):
+    valores = np.empty_like(inovacao)
+    valores[0] = inicial
+    z = _escore_2026(_spec(cfg, var, _ANO_BASE), inicial)
+    for i in range(1, _N_ANOS):
+        z = rho * z + np.sqrt(1 - rho ** 2) * inovacao[i]
+        spec = _spec(cfg, var, _ANO_BASE + i)
+        valores[i] = amostrar_u(spec, _cdf(z))
+    return valores
+
+def _interpolar(anual, meses):
+    ano, resto = np.divmod(meses, 12)
+    proximo = np.minimum(ano + 1, len(anual) - 1)
+    peso = (resto / 12)[:, None]
+    return (anual[ano] * (1 - peso) + anual[proximo] * peso).T
+
+def _por_ano_civil(anual, meses):
+    return ((1 + anual[(meses + 11) // 12]) ** (1 / 12) - 1).T
+
+def _ruido_cambio(cfg, n, meses, rng):
+    if rng is None:
+        return 1.0
+    u = np.clip(rng.random((_N_MESES, n)), _U_MIN, 1 - _U_MIN)
+    z = _normal_ppf(u)
+    z[0] = 0.0
+    return np.exp(valor_fixo(cfg, 'macro_cambio_ruido_mensal') * z[meses]).T
+
+def _indice_precos(ipca_m, passos):
+    mes = passos.data_ini.astype('datetime64[M]')
+    um_dia = np.timedelta64(1, 'D')
+    dias_mes = ((mes + 1).astype('datetime64[D]') - mes.astype('datetime64[D]')) / um_dia
+    dias_passo = (passos.data_fim - passos.data_ini) / um_dia + 1
+    fracao = np.where(passos.tipo == 'mes', 1.0, dias_passo / dias_mes)
+    fator = (1 + ipca_m[:, :-1]) ** fracao[:-1]
+    uns = np.ones((len(ipca_m), 1))
+    return np.cumprod(np.hstack([uns, fator]), axis=1)
+
+def _meses_dos_passos(passos):
+    meses = (passos.data_ini.astype('datetime64[M]') - _MES_BASE).astype(int)
+    if meses.min() < 0 or meses.max() >= _N_MESES:
+        raise ValueError('passos fora do período dez/2026..dez/2037')
+    return meses
+
+def trajetorias(cfg, par, passos, rng):
+    meses = _meses_dos_passos(passos)
+    n = len(par[f'macro_ipca_{_ANO_BASE}'])
+    rho = 0.0 if rng is None else valor_fixo(cfg, 'macro_ar1')
+    inovacoes = _inovacoes(cfg, n, rng)
+    anual = {var: _anuais(cfg, var, par[f'macro_{var}_{_ANO_BASE}'], inovacoes[var], rho) for var in _VARIAVEIS}
+    selic_aa = _interpolar(anual['selic'], meses)
+    selic_m = (1 + selic_aa) ** (1 / 12) - 1
+    tendencia = _interpolar(anual['cambio'], meses)
+    ipca_m = _por_ano_civil(anual['ipca'], meses)
+    return Macro(ipca_m=ipca_m, selic_m=selic_m, selic_aa=selic_aa, selic_delta_m=selic_m - selic_m[:, :1], cambio=tendencia * _ruido_cambio(cfg, n, meses, rng), cambio_tendencia=tendencia, igpm_m=_por_ano_civil(anual['igpm'], meses), indice_precos=_indice_precos(ipca_m, passos))
+
+## simrenda/metricas.py
+from types import SimpleNamespace
+import numpy as np
+Z95 = 1.96
+N_MIN = 2000
+N_MAX = 200000
+LOTE = 1000
+TOL_PROB = 0.01
+TOL_REAIS = 250.0
+RUINA_MAXIMA = 0.3
+ALVO_PROVA = 20000
+LOTES_DENTRO = 2
+LOTES_MESMA_ESCOLHA = 3
+CAMPOS = ('meta_atingida', 'ruina', 'divida_max', 'posicao_dia90', 'posicao_final', 'renda_extra_30d_dia90')
+OPCIONAIS = ('horas_max_semana', 'primeiro_real_por_fonte')
+PERCENTIS = {'renda_extra_30d_dia90': (10, 50, 90), 'divida_max': (50, 95), 'posicao_dia90': (5, 50, 95), 'posicao_final': (5, 50, 95)}
+VIGIADOS = (('posicao_dia90', (5, 50, 95)), ('posicao_final', (5, 50, 95)), ('divida_max', (95,)))
+
+def ic_proporcao(k: int, n: int) -> tuple[float, float, float]:
+    if n <= 0:
+        raise ValueError('n deve ser positivo')
+    p = k / n
+    z2 = Z95 * Z95
+    centro = (p + z2 / (2 * n)) / (1 + z2 / n)
+    meia = Z95 * np.sqrt(p * (1 - p) / n + z2 / (4 * n * n)) / (1 + z2 / n)
+    return (float(p), float(max(0.0, centro - meia)), float(min(1.0, centro + meia)))
+
+def ic_percentil(x: np.ndarray, q: float) -> tuple[float, float, float]:
+    ordenado = np.sort(np.asarray(x, dtype=float))
+    n = ordenado.size
+    if n == 0:
+        raise ValueError('amostra vazia')
+    meia = Z95 * np.sqrt(n * q * (1 - q))
+    posto_lo = int(np.clip(np.floor(n * q - meia), 1, n))
+    posto_hi = int(np.clip(np.ceil(n * q + meia), 1, n))
+    return (float(np.quantile(ordenado, q)), float(ordenado[posto_lo - 1]), float(ordenado[posto_hi - 1]))
+
+def ic_diferenca_pareada(a: np.ndarray, b: np.ndarray) -> tuple[float, float, float]:
+    dif = np.asarray(a, dtype=float) - np.asarray(b, dtype=float)
+    if dif.size < 2:
+        raise ValueError('são necessárias ao menos 2 trajetórias')
+    media = float(dif.mean())
+    meia = float(Z95 * dif.std(ddof=1) / np.sqrt(dif.size))
+    return (media, media - meia, media + meia)
+
+def _proporcao(marcas) -> dict:
+    p, lo, hi = ic_proporcao(int(np.count_nonzero(marcas)), len(marcas))
+    return {'valor': p, 'lo': lo, 'hi': hi}
+
+def _percentis(x, percentis) -> dict:
+    saida = {}
+    for pct in percentis:
+        valor, lo, hi = ic_percentil(x, pct / 100)
+        saida[f'p{pct}'] = valor
+        saida[f'p{pct}_ic'] = [lo, hi]
+    return saida
+
+def _primeiro_real(dias) -> dict:
+    dias = np.asarray(dias, dtype=float)
+    finitos = dias[np.isfinite(dias)]
+    p50, p90 = (float(v) for v in np.percentile(finitos, (50, 90))) if finitos.size else (None, None)
+    return {'p50': p50, 'p90': p90, 'fracao_nunca': float(1 - finitos.size / dias.size)}
+
+def resumir(res) -> dict:
+    resumo = {'n': int(len(res.ruina)), 'p_meta': _proporcao(res.meta_atingida), 'p_ruina': _proporcao(res.ruina)}
+    for campo, percentis in PERCENTIS.items():
+        resumo[campo] = _percentis(getattr(res, campo), percentis)
+    horas = getattr(res, 'horas_max_semana', None)
+    if horas is not None:
+        resumo['horas_max_semana'] = _percentis(horas, (50, 95))
+    primeiro = getattr(res, 'primeiro_real_por_fonte', None)
+    if primeiro:
+        resumo['primeiro_real_por_fonte'] = {fonte: _primeiro_real(dias) for fonte, dias in primeiro.items()}
+    return resumo
+
+def meias_larguras(resumo: dict, tol_prob: float=TOL_PROB, tol_reais: float=TOL_REAIS) -> dict:
+    saida = {}
+    for nome in ('p_meta', 'p_ruina'):
+        ic = resumo[nome]
+        saida[nome] = ((ic['hi'] - ic['lo']) / 2, tol_prob)
+    for campo, percentis in VIGIADOS:
+        for pct in percentis:
+            lo, hi = resumo[campo][f'p{pct}_ic']
+            saida[f'{campo}_p{pct}'] = ((hi - lo) / 2, tol_reais)
+    return saida
+
+def escolher_padrao(resumos: dict, ruina_maxima: float=RUINA_MAXIMA) -> str:
+    seguras = [k for k, r in resumos.items() if r['p_ruina']['hi'] <= ruina_maxima]
+    if seguras:
+        return max(seguras, key=lambda k: resumos[k]['p_meta']['valor'])
+    return min(resumos, key=lambda k: resumos[k]['p_ruina']['valor'])
+
+def _nomear(politicas) -> dict:
+    if isinstance(politicas, dict):
+        return dict(politicas)
+    return {getattr(p, 'nome', str(p)): p for p in politicas}
+
+def _semente_lote(semente: int, indice: int) -> int:
+    return int(np.random.SeedSequence([semente, indice]).generate_state(1)[0])
+
+def _extrair(res) -> dict:
+    amostra = {c: np.asarray(getattr(res, c)) for c in CAMPOS}
+    for campo in OPCIONAIS:
+        if getattr(res, campo, None) is not None:
+            amostra[campo] = getattr(res, campo)
+    amostra['par'] = dict(getattr(res, 'par', {}))
+    return amostra
+
+def _juntar(partes: list):
+    if isinstance(partes[0], dict):
+        return {k: _juntar([p[k] for p in partes]) for k in partes[0]}
+    if np.ndim(partes[0]) == 0:
+        return partes[0]
+    return np.concatenate(partes)
+
+def _rodar_lote(cfg, politicas, nomes, semente, indice, horizonte_meses, lote, simulador, sobrescrever) -> dict:
+    if simulador is None:
+        from simrenda.motor import simular as simulador
+    semente_lote = _semente_lote(semente, indice)
+    return {nome: _extrair(simulador(cfg, politicas[nome], lote, semente_lote, horizonte_meses, sobrescrever=sobrescrever)) for nome in nomes}
+
+def _registro(resumos, n, recomendada, tol_prob, tol_reais) -> dict:
+    registro = {'n': n, 'recomendada': recomendada, 'politicas': {}}
+    for nome, resumo in resumos.items():
+        larguras = meias_larguras(resumo, tol_prob, tol_reais)
+        estimativas = {'p_meta': resumo['p_meta']['valor'], 'p_ruina': resumo['p_ruina']['valor']}
+        for campo, percentis in VIGIADOS:
+            for pct in percentis:
+                estimativas[f'{campo}_p{pct}'] = resumo[campo][f'p{pct}']
+        registro['politicas'][nome] = {'estimativas': estimativas, 'meias_larguras': {k: hw for k, (hw, _) in larguras.items()}}
+    registro['dentro'] = all((hw <= tol for r in resumos.values() for hw, tol in meias_larguras(r, tol_prob, tol_reais).values()))
+    return registro
+
+def _parou(historico: list, n_min: int) -> bool:
+    if historico[-1]['n'] < n_min or len(historico) < LOTES_MESMA_ESCOLHA:
+        return False
+    dentro = all((h['dentro'] for h in historico[-LOTES_DENTRO:]))
+    escolhas = {h['recomendada'] for h in historico[-LOTES_MESMA_ESCOLHA:]}
+    return dentro and len(escolhas) == 1
+
+def rodar_ate_convergir(cfg, politicas, semente, horizonte_meses, n_min=N_MIN, n_max=N_MAX, lote=LOTE, tol_prob=TOL_PROB, tol_reais=TOL_REAIS, escolher=None, sobrescrever=None, simulador=None) -> dict:
+    if lote <= 0 or n_max < lote:
+        raise ValueError('exige 0 < lote <= n_max')
+    politicas = _nomear(politicas)
+    escolher = escolher or escolher_padrao
+    partes = {nome: [] for nome in politicas}
+    historico, convergiu = ([], False)
+    for indice in range(n_max // lote):
+        novos = _rodar_lote(cfg, politicas, politicas, semente, indice, horizonte_meses, lote, simulador, sobrescrever)
+        for nome, amostra in novos.items():
+            partes[nome] = [_juntar(partes[nome] + [amostra])]
+        amostras = {nome: p[0] for nome, p in partes.items()}
+        resumos = {nome: resumir(SimpleNamespace(**a)) for nome, a in amostras.items()}
+        historico.append(_registro(resumos, (indice + 1) * lote, escolher(resumos), tol_prob, tol_reais))
+        convergiu = _parou(historico, n_min)
+        if convergiu:
+            break
+    return {'n_estrela': historico[-1]['n'], 'convergiu': convergiu, 'recomendada': historico[-1]['recomendada'], 'historico': historico, 'resumos': resumos, 'amostras': amostras}
+
+def _estimativas_prova(amostra: dict) -> dict:
+    return {'p_meta': _proporcao(amostra['meta_atingida']), 'p_ruina': _proporcao(amostra['ruina'])}
+
+def prova_estabilidade(cfg, politicas, resultado, semente, horizonte_meses, lote=LOTE, alvo_min=ALVO_PROVA, escolher=None, sobrescrever=None, simulador=None) -> dict:
+    politicas = _nomear(politicas)
+    escolher = escolher or escolher_padrao
+    nomes = [resultado['recomendada']]
+    outras = {k: v for k, v in resultado['resumos'].items() if k != nomes[0]}
+    if outras:
+        nomes.append(escolher(outras))
+    n_estrela = resultado['n_estrela']
+    alvo = max(2 * n_estrela, alvo_min)
+    amostras = {k: resultado['amostras'][k] for k in nomes}
+    base = {k: _estimativas_prova(a) for k, a in amostras.items()}
+    curva = [{'n': n_estrela, 'politicas': base}]
+    variacao = {k: {'p_meta': 0.0, 'p_ruina': 0.0} for k in nomes}
+    for indice in range(n_estrela // lote, -(-alvo // lote)):
+        novos = _rodar_lote(cfg, politicas, nomes, semente, indice, horizonte_meses, lote, simulador, sobrescrever)
+        amostras = {k: _juntar([amostras[k], novos[k]]) for k in nomes}
+        atual = {k: _estimativas_prova(a) for k, a in amostras.items()}
+        curva.append({'n': (indice + 1) * lote, 'politicas': atual})
+        for k in nomes:
+            for metrica in variacao[k]:
+                delta = abs(atual[k][metrica]['valor'] - base[k][metrica]['valor'])
+                variacao[k][metrica] = max(variacao[k][metrica], delta)
+    return {'n_estrela': n_estrela, 'n_final': curva[-1]['n'], 'politicas': nomes, 'curva': curva, 'variacao_max': variacao}
+
+def _comparar(baixo, alto, estimar) -> tuple[float, bool]:
+    va, lo_a, hi_a = estimar(baixo)
+    vb, lo_b, hi_b = estimar(alto)
+    combinada = np.hypot((hi_a - lo_a) / 2, (hi_b - lo_b) / 2)
+    return (float(vb - va), bool(abs(vb - va) > 2 * combinada))
+
+def _linha_tornado(nome, valores, metricas) -> dict:
+    ordem = np.argsort(valores, kind='stable')
+    k = len(ordem) // 5
+    baixo, alto = (ordem[:k], ordem[-k:])
+
+    def proporcao(x):
+        return ic_proporcao(int(np.count_nonzero(x)), len(x))
+    linha = {'parametro': nome}
+    detectavel = False
+    for chave, metrica, estimar in (('p_meta', 'meta', proporcao), ('p_ruina', 'ruina', proporcao), ('divida_max_p50', 'divida_max', lambda x: ic_percentil(x, 0.5))):
+        x = np.asarray(metricas[metrica])
+        linha[f'dif_{chave}'], passou = _comparar(x[baixo], x[alto], estimar)
+        linha[f'detectavel_{chave}'] = passou
+        detectavel = detectavel or passou
+    linha['detectavel'] = detectavel
+    return linha
+
+def tornado(par: dict, metricas: dict, top: int=15) -> list[dict]:
+    linhas = []
+    for nome, valores in par.items():
+        valores = np.asarray(valores)
+        if valores.ndim != 1 or len(valores) < 5 or np.all(valores == valores[0]):
+            continue
+        linhas.append(_linha_tornado(nome, valores, metricas))
+    linhas.sort(key=lambda x: (-abs(x['dif_p_meta']), -abs(x['dif_p_ruina']), x['parametro']))
+    return linhas[:top]
+
+## simrenda/metricas_motor.py
+import numpy as np
+from simrenda.fontes import FONTES
+from simrenda.parametros import duvida
+_CENTAVO = 0.005
+_INCLUSOES = (('meta_inclui_plantao_extra', 'extra'), ('meta_inclui_outro', 'outro_tele'))
+
+def fontes_da_meta(cfg):
+    fontes = list(duvida(cfg, 'meta_fontes'))
+    fontes += [f for chave, f in _INCLUSOES if duvida(cfg, chave)]
+    desconhecidas = set(fontes) - set(FONTES)
+    if desconhecidas:
+        raise ValueError(f'meta_fontes desconhecidas: {desconhecidas}')
+    return tuple(dict.fromkeys(fontes))
+
+def _soma(series, chaves, janela):
+    return sum((series[k][:, janela].sum(axis=1) for k in chaves))
+
+def renda_extra(integ, par):
+    dia = int(par['meta_dia'][0])
+    janela = slice(dia - int(par['meta_janela_dias'][0]) + 1, dia + 1)
+    ate = slice(0, dia + 1)
+    marketing = integ.marketing[:, janela].sum(axis=1)
+    custos = integ.custos[:, janela].sum(axis=1)
+
+    def liquida(chaves, bruto):
+        return _soma(bruto, chaves, janela) - _soma(integ.tributos, chaves, janela) - marketing
+    meta = liquida(integ.fontes_meta, integ.receitas)
+    return {'renda_extra_30d_dia90': meta, 'meta_atingida': meta >= par['meta_valor'], 'renda_extra_30d_dia90_ampla': liquida(FONTES, integ.receitas) - custos, 'renda_por_fonte': {k: integ.receitas[k][:, janela].sum(axis=1) for k in FONTES}, 'renda_extra_competencia_dia90': _soma(integ.competencia, integ.fontes_meta, janela) - marketing, 'saldo_90d': _soma(integ.receitas, FONTES, ate) - integ.marketing[:, ate].sum(axis=1), 'primeiro_real_por_fonte': integ.fontes.primeiro_real_dia, 'horas_max_semana': integ.horas_max, 'horas_projeto': integ.horas_projeto, 'marketing_gasto': integ.marketing.sum(axis=1), 'leads_pagos': sum(integ.fontes.leads_pagos.values())}
+
+def _mes_quitacao(divida, meses):
+    pico = divida.argmax(axis=1)
+    depois = np.arange(divida.shape[1]) > pico[:, None]
+    zerada = depois & (divida <= _CENTAVO)
+    mes = np.where(zerada.any(axis=1), meses[zerada.argmax(axis=1)], np.inf)
+    return np.where(divida.max(axis=1) <= _CENTAVO, 0.0, mes)
+
+def _renda_do_mes(integ, quais):
+    return _soma(integ.receitas, integ.fontes_meta, quais) - _soma(integ.tributos, integ.fontes_meta, quais) - integ.marketing[:, quais].sum(axis=1)
+
+def longo_prazo(ctx, integ, caixa, divida, horizonte, series):
+    meses = ctx.passos.indice_mes[ctx.grade.passo]
+    saida = {'mes_quitacao': _mes_quitacao(divida, meses)}
+    if not series:
+        return saida
+    quais = [np.flatnonzero(meses == m) for m in range(1, horizonte + 1)]
+    fim = [q[-1] for q in quais]
+    saida['caixa_mensal'] = caixa[:, fim]
+    saida['divida_mensal'] = divida[:, fim]
+    if integ:
+        saida['renda_extra_mensal'] = np.column_stack([_renda_do_mes(integ, q) for q in quais])
+    return saida
+
+## simrenda/motor.py
+from dataclasses import dataclass
+from datetime import date
+import numpy as np
+from simrenda import agenda as agenda_mod
+from simrenda import macro as macro_mod
+from simrenda import razao as razao_mod
+from simrenda.fase_mensal import Grade, fator_aluguel, par_credito
+from simrenda.integracao import Integracao
+from simrenda.metricas_motor import longo_prazo, renda_extra
+from simrenda.calendario import construir_passos
+from simrenda.credito import divida_total
+from simrenda.parametros import aplicar_duvida, aplicar_duvidas_numericas, duvida, sortear_parametros, valor_fixo
+FLUXOS = ('parametros', 'macro', 'saude', 'pagador', 'despesas', 'tele', 'outro_tele', 'at', 'viab', 'dev', 'pericia', 'prod', 'prep', 'extra', 'inesperados')
+_OPCOES = ('sem_outro', 'sem_renda_plantao', 'sem_despesas_fixas', 'desde', 'eventos_extra', 'renda_plantao_base_fixa')
+
+@dataclass
+class Resultado:
+    ruina: np.ndarray
+    divida_max: np.ndarray
+    posicao_dia90: np.ndarray
+    posicao_final: np.ndarray
+    caixa_inicial: np.ndarray
+    caixa_final: np.ndarray
+    divida_final: np.ndarray
+    entradas: np.ndarray
+    saidas: np.ndarray
+    credito_tomado: np.ndarray
+    credito_pago: np.ndarray
+    juros: np.ndarray
+    inadimplencia_max: np.ndarray
+    renda_extra_30d_dia90: np.ndarray
+    meta_atingida: np.ndarray
+    renda_extra_30d_dia90_ampla: np.ndarray
+    renda_por_fonte: dict
+    renda_extra_competencia_dia90: np.ndarray
+    saldo_90d: np.ndarray
+    primeiro_real_por_fonte: dict
+    horas_max_semana: np.ndarray
+    horas_projeto: np.ndarray
+    marketing_gasto: np.ndarray
+    leads_pagos: np.ndarray
+    par: dict
+    mes_quitacao: np.ndarray
+    caixa: np.ndarray = None
+    divida: np.ndarray = None
+    caixa_mensal: np.ndarray = None
+    divida_mensal: np.ndarray = None
+    renda_extra_mensal: np.ndarray = None
+
+@dataclass
+class Contexto:
+    cfg: dict
+    politica: object
+    par: dict
+    passos: object
+    macro: object
+    agenda: agenda_mod.Agenda
+    razao: razao_mod.Razao
+    rng: dict
+    faturas: np.ndarray
+    grade: Grade
+    fator_aluguel: np.ndarray
+
+def _separar(cfg, sobrescrever):
+    parametros, opcoes = ({}, {})
+    for chave, valor in (sobrescrever or {}).items():
+        if chave in _OPCOES:
+            opcoes[chave] = valor
+        elif chave in cfg['duvidas']:
+            cfg = aplicar_duvida(cfg, chave, valor)
+        elif chave in cfg['parametros']:
+            parametros[chave] = valor
+        else:
+            raise KeyError(f"sobrescrever: chave desconhecida '{chave}'")
+    return (cfg, parametros, opcoes)
+
+def _preparar(cfg, politica, n, semente, horizonte, deterministico, extra):
+    cfg, trocas, opcoes = _separar(cfg, extra)
+    inicio = date.fromisoformat(valor_fixo(cfg, 'data_inicio'))
+    passos = construir_passos(inicio, horizonte)
+    filhos = np.random.SeedSequence(semente).spawn(len(FLUXOS))
+    rng = {nome: np.random.default_rng(s) for nome, s in zip(FLUXOS, filhos)}
+    par = sortear_parametros(cfg, n, rng['parametros'], deterministico)
+    par = aplicar_duvidas_numericas(cfg, par)
+    par.update({k: np.full(n, float(v)) for k, v in trocas.items()})
+    acaso = (lambda nome: None) if deterministico else rng.get
+    macro = macro_mod.trajetorias(cfg, par, passos, acaso('macro'))
+    agenda = agenda_mod.montar(cfg, par, passos, macro, politica.corte_cartao_mes, acaso('despesas'), opcoes)
+    razao = razao_mod.Razao.novo(par['caixa_inicial'], duvida(cfg, 'ponte_modo'))
+    return Contexto(cfg, politica, par, passos, macro, agenda, razao, rng, agenda_mod.datas_de_fatura(cfg, passos), Grade(cfg, passos), fator_aluguel(cfg, passos, macro))
+
+def _passo(ctx, t):
+    dias_slot = ctx.grade.dia
+    dia = int(dias_slot[t])
+    dias = int(dia - dias_slot[t - 1]) if t else 0
+    proxima = int(ctx.faturas[np.searchsorted(ctx.faturas, dia, side='right')])
+    par = par_credito(ctx.par, ctx.macro, ctx.grade.passo[t])
+    return razao_mod.passo(ctx.razao, ctx.agenda, par, t, dias, ctx.politica.credito_dia25, proxima, dia)
+
+def _rodar(ctx, ganchos):
+    forma = (len(ctx.razao.caixa), len(ctx.grade))
+    caixa, divida, atraso = (np.zeros(forma, order='F') for _ in range(3))
+    for t in range(forma[1]):
+        for gancho in ganchos:
+            gancho(ctx, t)
+        atraso[:, t] = _passo(ctx, t)
+        caixa[:, t] = ctx.razao.caixa
+        divida[:, t] = divida_total(ctx.razao.credito)
+    return (caixa, divida, atraso)
+
+def _sem_renda(n):
+    zeros = np.zeros(n)
+    campos = ('renda_extra_30d_dia90', 'renda_extra_30d_dia90_ampla', 'renda_extra_competencia_dia90', 'saldo_90d', 'horas_max_semana', 'horas_projeto', 'marketing_gasto', 'leads_pagos')
+    return {**{c: zeros for c in campos}, 'meta_atingida': zeros > 0, 'renda_por_fonte': {}, 'primeiro_real_por_fonte': {}}
+
+def _resultado(ctx, caixa, divida, atraso, integ, horizonte, series):
+    par, razao, estado = (ctx.par, ctx.razao, ctx.razao.credito)
+    t90 = min(int(par['meta_dia'][0]), caixa.shape[1] - 1)
+    divida_max, atraso_max = (divida.max(axis=1), atraso.max(axis=1))
+    return Resultado(ruina=(divida_max > par['perda_maxima']) | (atraso_max > 0.005), divida_max=divida_max, posicao_dia90=caixa[:, t90] - divida[:, t90], posicao_final=caixa[:, -1] - divida[:, -1], caixa_inicial=par['caixa_inicial'].astype(float), caixa_final=caixa[:, -1].copy(), divida_final=divida[:, -1].copy(), entradas=razao.entradas, saidas=razao.saidas, credito_tomado=estado.credito_tomado, credito_pago=estado.credito_pago, juros=estado.juros_e_encargos, inadimplencia_max=atraso_max, **renda_extra(integ, par) if integ else _sem_renda(len(razao.caixa)), par=par, caixa=caixa if series else None, divida=divida if series else None, **longo_prazo(ctx, integ, caixa, divida, horizonte, series))
+
+def simular(cfg, politica, n, semente, horizonte_meses, guardar_series=False, deterministico=False, sobrescrever=None, ganchos=(), integrar=True):
+    ctx = _preparar(cfg, politica, n, semente, horizonte_meses, deterministico, sobrescrever)
+    integ = None
+    if integrar:
+        integ = Integracao(ctx, horizonte_meses, deterministico)
+        ganchos = (integ, *ganchos)
+    return _resultado(ctx, *_rodar(ctx, ganchos), integ, horizonte_meses, guardar_series)
+
+## simrenda/pagamentos.py
+from datetime import date
+import numpy as np
+from simrenda import choques
+from simrenda.calendario import ajustar_vencimento, dia_de_pagamento
+from simrenda.parametros import duvida
+_VALORES_ALEATORIOS = ('despesa_inesperada_valor', 'entrada_inesperada_valor')
+
+def somar_meses(d: date, meses: int):
+    anos, mes = divmod(d.month - 1 + meses, 12)
+    return (d.year + anos, mes + 1)
+
+def indice_de_vencimento(cfg, inicio: date, ano, mes, dia) -> int:
+    prorroga = duvida(cfg, 'vencimento_feriado_prorroga')
+    d = ajustar_vencimento(dia_de_pagamento(ano, mes, dia), 'posterior' if prorroga else 'igual')
+    return (d - inicio).days
+
+class Saude:
+
+    def __init__(self, cfg, par, n, grade, deterministico):
+        self.cfg, self.grade, self.datas = (cfg, grade, grade.datas)
+        self.inicio = grade.inicio
+        self.ativo = not deterministico
+        self.estado = choques.EstadoChoques.criar(n)
+        self.par = {**par, **{k: cfg['parametros'][k] for k in _VALORES_ALEATORIOS}}
+        self.horas_semana = np.zeros(n)
+        self.adiado = {k: np.zeros((n, len(grade)), order='F') for k in ('base', 'extra')}
+        self.capacidade = {}
+
+    def atualizar(self, t, dia, dias_passo, rng):
+        if self.ativo:
+            choques.atualizar_saude(self.estado, self.horas_semana, dia, dias_passo, self.par, rng['saude'])
+            choques.atualizar_pagador(self.estado, dia, dias_passo, self.par, rng['pagador'])
+        chave = somar_meses(self.datas[t], 0)
+        soma, dias = self.capacidade.get(chave, (0.0, 0))
+        fator = self.estado.fator_saude * self.estado.escala_fator
+        self.capacidade[chave] = (soma + fator, dias + 1)
+
+    def _capacidade_trabalhada(self, t):
+        defasagem = duvida(self.cfg, 'plantao_defasagem_meses')
+        chave = somar_meses(self.datas[t], -defasagem)
+        soma, dias = self.capacidade.get(chave, (1.0, 1))
+        return soma / dias
+
+    def pagar(self, tipo, t, valor):
+        ate = self.estado.pagador_atraso_ate
+        atrasa = (ate > self.grade.dia[t]) & (valor > 0)
+        if atrasa.any():
+            quem = np.flatnonzero(atrasa)
+            self._adiar(tipo, quem, np.ceil(ate[quem]).astype(int), valor[quem] * (1 - self.estado.pagador_calote[quem]))
+            valor = np.where(atrasa, 0.0, valor)
+        return valor + self.adiado[tipo][:, t]
+
+    def _adiar(self, tipo, quem, dias, valores):
+        for dia in np.unique(dias):
+            alvo = self.grade.slot_do_dia(dia)
+            if alvo is not None:
+                mesmos = dias == dia
+                self.adiado[tipo][quem[mesmos], alvo] += valores[mesmos]
+
+    def plantao_base(self, agenda, t):
+        valor = agenda.renda_plantao[:, t]
+        if valor.any():
+            valor = valor * self._capacidade_trabalhada(t)
+        agenda.renda_plantao[:, t] = self.pagar('base', t, valor)
+
+    def inesperados(self, agenda, t, dias_passo, rng):
+        if not self.ativo:
+            return
+        despesa, entrada = choques.despesas_e_entradas_inesperadas(dias_passo, self.par, rng['inesperados'], len(self.horas_semana))
+        agenda.outros[:, t] += despesa
+        agenda.renda_outras[:, t] += entrada
+
+def lancar_tributo(cfg, par, agenda, grade, t, tributo):
+    ano, mes = somar_meses(grade.datas[t], 1)
+    dia = indice_de_vencimento(cfg, grade.inicio, ano, mes, int(par['das_dia'][0]))
+    alvo = grade.slot_do_dia(dia, obrigacao=True)
+    if alvo is not None:
+        agenda.tributos[:, alvo] += tributo
+
+## simrenda/parametros.py
+import copy
+import json
+import numpy as np
+from simrenda.distribuicoes import amostrar, correlacionar, moda
+_TAGS = {'FATO', 'A', 'M', 'B', 'EST', 'VER'}
+_CHAVES = {'fixo': ('valor',), 'tri': ('min', 'moda', 'max'), 'pert': ('min', 'moda', 'max'), 'ln_quantis': ('p10', 'p50', 'p90'), 'ln_trunc': ('min', 'moda', 'max'), 'normal_trunc': ('min', 'mediana', 'max', 'dp'), 'bern': ('p',), 'uniforme': ('min', 'max'), 'estrutura': ()}
+_ORDEM = {'tri': ('min', 'moda', 'max'), 'pert': ('min', 'moda', 'max'), 'ln_trunc': ('min', 'moda', 'max'), 'normal_trunc': ('min', 'mediana', 'max'), 'ln_quantis': ('p10', 'p50', 'p90'), 'uniforme': ('min', 'max')}
+_POSITIVA = {'ln_quantis': 'p10', 'ln_trunc': 'moda'}
+_EPS = 1e-12
+
+def _numero(x):
+    return isinstance(x, (int, float)) and (not isinstance(x, bool))
+
+def _exigir(condicao, ident, motivo):
+    if not condicao:
+        raise ValueError(f"parâmetro '{ident}': {motivo}")
+
+def _validar_faixas(ident, dist, valores):
+    for chave in _CHAVES[dist]:
+        _exigir(chave in valores, ident, f'falta valores.{chave}')
+        if dist != 'fixo':
+            _exigir(_numero(valores[chave]), ident, f'{chave} não numérico')
+    ordem = [valores[c] for c in _ORDEM.get(dist, ())]
+    _exigir(ordem == sorted(ordem), ident, f'faixa fora de ordem {_ORDEM.get(dist)}: {ordem}')
+    if dist == 'bern':
+        _exigir(0 <= valores['p'] <= 1, ident, 'p fora de [0, 1]')
+    if dist in _POSITIVA:
+        chave = _POSITIVA[dist]
+        _exigir(valores[chave] > 0, ident, f'{chave} deve ser positivo')
+
+def _validar_parametro(ident, spec):
+    _exigir(spec.get('id') == ident, ident, 'id difere da chave')
+    _exigir(spec.get('dist') in _CHAVES, ident, 'dist desconhecida')
+    _exigir(spec.get('tag') in _TAGS, ident, 'tag ausente ou inválida')
+    fonte = spec.get('fonte')
+    _exigir(isinstance(fonte, str) and fonte.strip(), ident, 'fonte vazia')
+    valores = spec.get('valores')
+    _exigir(isinstance(valores, dict), ident, 'valores ausente')
+    _validar_faixas(ident, spec['dist'], valores)
+    cargas = spec.get('cargas') or {}
+    soma = sum((c * c for c in cargas.values()))
+    _exigir(soma <= 1 + _EPS, ident, 'soma dos quadrados das cargas > 1')
+
+def carregar(caminho):
+    with open(caminho, encoding='utf-8') as arquivo:
+        cfg = json.load(arquivo)
+    for ident, spec in cfg['parametros'].items():
+        _validar_parametro(ident, spec)
+    for chave, item in cfg['duvidas'].items():
+        if 'valor' not in item:
+            raise ValueError(f"dúvida '{chave}': falta valor")
+    return cfg
+
+def _amostravel(spec):
+    if spec['dist'] == 'estrutura':
+        return False
+    return spec['dist'] != 'fixo' or _numero(spec['valores']['valor'])
+
+def sortear_parametros(cfg, n, rng, deterministico=False):
+    specs = {k: v for k, v in sorted(cfg['parametros'].items()) if _amostravel(v)}
+    if deterministico:
+        return {k: np.full(n, moda(v)) for k, v in specs.items()}
+    amostras = {k: amostrar(v, n, rng) for k, v in specs.items()}
+    cargas = {k: dict(sorted((v.get('cargas') or {}).items())) for k, v in specs.items()}
+    return correlacionar(amostras, cargas, rng)
+
+def duvida(cfg, chave):
+    return cfg['duvidas'][chave]['valor']
+
+def aplicar_duvida(cfg, chave, valor):
+    if chave not in cfg['duvidas']:
+        raise KeyError(chave)
+    nova = copy.deepcopy(cfg)
+    nova['duvidas'][chave]['valor'] = valor
+    return nova
+
+def _pericia(cfg, par):
+    escolha = duvida(cfg, 'pericia_honorario_futuro')
+    atual = par['pericia_honorario_futuro']
+    if escolha == cfg['duvidas']['pericia_honorario_futuro'].get('valor_padrao', 'honorario_faixa'):
+        return atual
+    alternativas = estrutura(cfg, 'pericia_honorario_alternativas')
+    if escolha not in alternativas:
+        raise ValueError(f'pericia_honorario_futuro inválido: {escolha}')
+    faixa = alternativas[escolha]
+    if 'valor' in faixa:
+        return np.full_like(atual, float(faixa['valor']))
+    origem = cfg['parametros']['pericia_honorario_futuro']['valores']
+    posto = (atual - origem['min']) / (origem['max'] - origem['min'])
+    return faixa['min'] + posto * (faixa['max'] - faixa['min'])
+
+def _burnout(cfg, par):
+    modo = duvida(cfg, 'burnout_modo')
+    if modo == 'so_base':
+        return np.ones_like(par['m_fadiga'], dtype=float)
+    if modo != 'base_mais_fadiga':
+        raise ValueError(f'burnout_modo inválido: {modo}')
+    return par['m_fadiga']
+
+def aplicar_duvidas_numericas(cfg, par):
+    novo = dict(par)
+    for chave, item in cfg['duvidas'].items():
+        if 'valor_padrao' not in item or chave not in par:
+            continue
+        if cfg['parametros'][chave]['dist'] == 'fixo':
+            novo[chave] = np.full_like(par[chave], item['valor'], dtype=float)
+        else:
+            novo[chave] = par[chave] * (item['valor'] / item['valor_padrao'])
+    if 'pericia_honorario_futuro' in par:
+        novo['pericia_honorario_futuro'] = _pericia(cfg, par)
+    if 'm_fadiga' in par:
+        novo['m_fadiga'] = _burnout(cfg, par)
+    return novo
+
+def _valores_de(cfg, ident, dist):
+    spec = cfg['parametros'][ident]
+    _exigir(spec['dist'] == dist, ident, f'não é do tipo {dist}')
+    return copy.deepcopy(spec['valores'])
+
+def estrutura(cfg, ident):
+    return _valores_de(cfg, ident, 'estrutura')
+
+def valor_fixo(cfg, ident):
+    return _valores_de(cfg, ident, 'fixo')['valor']
+
+## simrenda/politicas.py
+from dataclasses import dataclass
+from itertools import product
+from simrenda.metricas import ic_diferenca_pareada
+from simrenda.parametros import estrutura
+
+@dataclass(frozen=True)
+class Politica:
+    marketing_total: float = 0
+    plantoes_extras_mes: int = 0
+    corte_cartao_mes: float = 0
+    mix: str = 'M0'
+    outro_telemedicina: bool = False
+    credito_dia25: str = 'ponte_outro_cartao'
+
+    @property
+    def nome(self) -> str:
+        return f'mkt{self.marketing_total:g}_ex{self.plantoes_extras_mes}_corte{self.corte_cartao_mes:g}_{self.mix}_outro{int(self.outro_telemedicina)}_{self.credito_dia25}'
+
+def _aceita_marketing(mixes: dict, mix: str) -> bool:
+    fracoes = mixes['fracoes'][mix]
+    return any((fracoes.get(f, 0) > 0 for f in mixes['aceitam_marketing']))
+
+def validar(politica: Politica, cfg: dict, horizonte_meses: int) -> dict:
+    mixes = estrutura(cfg, 'mixes')
+    if politica.mix not in mixes['fracoes']:
+        raise ValueError(f'mix desconhecido: {politica.mix!r}')
+    fracoes = mixes['fracoes'][politica.mix]
+    minimo = mixes['horizonte_acima_de'].get(politica.mix, 0)
+    if horizonte_meses <= minimo:
+        raise ValueError(f'{politica.mix} exige horizonte > {minimo} meses')
+    opcoes = estrutura(cfg, 'extra_plantao')['opcoes_por_mes']
+    if politica.plantoes_extras_mes not in opcoes:
+        raise ValueError(f'plantoes_extras_mes fora de {opcoes}')
+    if politica.marketing_total < 0:
+        raise ValueError('marketing_total negativo')
+    if politica.marketing_total > 0 and (not _aceita_marketing(mixes, politica.mix)):
+        raise ValueError(f'marketing > 0 sem fonte que o aceite no mix {politica.mix}')
+    return fracoes
+
+def grade(cfg: dict, horizonte_meses: int) -> list[Politica]:
+    opcoes, mixes = (estrutura(cfg, 'grade_politicas'), estrutura(cfg, 'mixes'))
+    saida = []
+    for marketing, extras, corte, mix in product(opcoes['marketing'], opcoes['extras'], opcoes['corte'], opcoes['mixes']):
+        if horizonte_meses <= mixes['horizonte_acima_de'].get(mix, 0):
+            continue
+        if marketing > 0 and (not _aceita_marketing(mixes, mix)):
+            continue
+        politica = Politica(marketing, extras, corte, mix)
+        validar(politica, cfg, horizonte_meses)
+        saida.append(politica)
+    return saida
+
+def _desempate(resumo: dict) -> tuple:
+    horas = resumo.get('horas_max_semana') or {}
+    return (resumo['divida_max']['p95'], horas.get('p50', 0.0))
+
+def _empatadas(melhor: str, seguras: list, amostras) -> list:
+    if amostras is None:
+        return []
+    saida = []
+    for nome in seguras:
+        if nome == melhor:
+            continue
+        _, lo, hi = ic_diferenca_pareada(amostras[melhor]['meta_atingida'], amostras[nome]['meta_atingida'])
+        if lo <= 0 <= hi:
+            saida.append(nome)
+    return saida
+
+def ordenar(resumos: dict, ruina_maxima: float) -> list[str]:
+
+    def chave(nome):
+        r = resumos[nome]
+        p_meta, p_ruina = (r['p_meta']['valor'], r['p_ruina']['valor'])
+        if r['p_ruina']['hi'] <= ruina_maxima:
+            return (0, -p_meta, *_desempate(r))
+        return (1, p_ruina, -p_meta, *_desempate(r))
+    return sorted(resumos, key=chave)
+
+def recomendar(resumos: dict, ruina_maxima: float, amostras=None) -> dict:
+    melhor = ordenar(resumos, ruina_maxima)[0]
+    seguras = [k for k, r in resumos.items() if r['p_ruina']['hi'] <= ruina_maxima]
+    if not seguras:
+        return {'politica': melhor, 'nenhuma_respeita_limiar': True, 'empates': [], 'motivo': f'nenhuma respeita P(ruína) <= {ruina_maxima:.0%}; escolhida a de menor P(ruína)'}
+    empates = _empatadas(melhor, seguras, amostras)
+    escolhida = min([melhor, *empates], key=lambda k: _desempate(resumos[k]))
+    motivo = f'maior P(meta) com P(ruína) <= {ruina_maxima:.0%}'
+    if empates:
+        motivo += '; empate estatístico decidido por menor dívida máxima P95 e menos horas'
+    return {'politica': escolhida, 'nenhuma_respeita_limiar': False, 'empates': [k for k in [melhor, *empates] if k != escolhida], 'motivo': motivo}
+
+## simrenda/razao.py
+from dataclasses import dataclass
+import numpy as np
+from simrenda import credito
+_ATRASAVEIS = ('ponte_outro_cartao',) + credito.PARCELADOS
+_COM_FATURA = ('ponte_outro_cartao', 'rotativo')
+_CENTAVO = 0.005
+
+@dataclass
+class Razao:
+    caixa: np.ndarray
+    credito: credito.EstadoCredito
+    entradas: np.ndarray
+    saidas: np.ndarray
+
+    @classmethod
+    def novo(cls, caixa_inicial, ponte_modo):
+        n = len(caixa_inicial)
+        return cls(np.array(caixa_inicial, float), credito.EstadoCredito.novo(n, ponte_modo), np.zeros(n), np.zeros(n))
+
+def _desembolsar(razao, valor):
+    pago = np.minimum(razao.caixa, valor)
+    razao.caixa = razao.caixa - pago
+    razao.saidas += valor
+    return valor - pago
+
+def _financiar(razao, falta, instrumento, par, t, vencimento):
+    estado = razao.credito
+    aprovado = None
+    if instrumento in credito.FORA_DO_CARTAO:
+        aprovado = par[f'{instrumento}_aprovacao'] >= 0.5
+    for nome in dict.fromkeys((instrumento, 'rotativo')):
+        if not falta.any():
+            return
+        venc = vencimento if nome in _COM_FATURA else None
+        falta = credito.tomar(estado, falta, nome, par, t, aprovado, venc)
+    credito.inadimplir(estado, falta, par, t)
+
+def passo(razao, agenda, par, t, dias, instrumento, vencimento, dia=None):
+    dia = t if dia is None else dia
+    estado = razao.credito
+    if dias:
+        credito.acumular(estado, dias, par)
+    renda = agenda.renda_plantao[:, t] + agenda.renda_outras[:, t]
+    razao.caixa = razao.caixa + renda
+    razao.entradas += renda
+    falta = _desembolsar(razao, agenda.essenciais[:, t] + agenda.tributos[:, t])
+    razao.caixa = razao.caixa - credito.pagar(estado, razao.caixa, dia)
+    falta = falta + _desembolsar(razao, agenda.cartao[:, t] + agenda.outros[:, t] + agenda.marketing[:, t])
+    if falta.any():
+        _financiar(razao, falta, instrumento, par, dia, vencimento)
+    _antecipar(razao, par, renda > 0)
+    razao.caixa = np.maximum(razao.caixa, 0)
+    return inadimplencia(estado, dia)
+
+def _antecipar(razao, par, tem_renda):
+    livre = np.where(tem_renda, np.maximum(razao.caixa - par['colchao_minimo'], 0), 0)
+    if livre.any():
+        razao.caixa = razao.caixa - credito.amortizar(razao.credito, livre)
+
+def inadimplencia(estado, t):
+    total = estado.inadimplencia.copy()
+    for nome in _ATRASAVEIS:
+        conta = estado.contas[nome]
+        vencida = (conta.vencimento >= 0) & (conta.vencimento <= t)
+        if not vencida.any():
+            continue
+        devido = conta.saldo
+        if nome in credito.PARCELADOS:
+            devido = np.minimum(conta.parcela_aberta + np.maximum(conta.saldo - conta.principal, 0), conta.saldo)
+        total += np.where(vencida & (devido > _CENTAVO), devido, 0)
+    return total
+
+## simrenda/tributos.py
+import numpy as np
+FAIXAS_ANEXO3 = ({'ate': 180000, 'aliquota': 0.06, 'deducao': 0}, {'ate': 360000, 'aliquota': 0.112, 'deducao': 9360}, {'ate': 720000, 'aliquota': 0.135, 'deducao': 17640}, {'ate': 1800000, 'aliquota': 0.16, 'deducao': 35640}, {'ate': 3600000, 'aliquota': 0.21, 'deducao': 125640}, {'ate': 4800000, 'aliquota': 0.33, 'deducao': 648000})
+ORIGENS_SIMPLES = ('servico', 'assinatura')
+
+def aliquota_simples_anexo3(rbt12, faixas=None):
+    faixas = faixas or FAIXAS_ANEXO3
+    rbt12 = np.asarray(rbt12, dtype=float)
+    tetos = np.array([f['ate'] for f in faixas[:-1]], dtype=float)
+    i = np.searchsorted(tetos, rbt12, side='left')
+    nominal = np.array([f['aliquota'] for f in faixas], dtype=float)[i]
+    deducao = np.array([f['deducao'] for f in faixas], dtype=float)[i]
+    positivo = rbt12 > 0
+    divisor = np.where(positivo, rbt12, 1.0)
+    efetiva = (rbt12 * nominal - deducao) / divisor
+    return np.where(positivo, efetiva, faixas[0]['aliquota'])
+
+def tributo_renda_extra(receita, rbt12, origem, par, faixas=None):
+    receita = np.asarray(receita, dtype=float)
+    if origem == 'dev':
+        return receita * par['dev_carga_tributaria']
+    if origem not in ORIGENS_SIMPLES:
+        raise ValueError(f'origem desconhecida: {origem!r}')
+    aliquota = aliquota_simples_anexo3(rbt12, faixas)
+    return receita * (aliquota + par['custo_fator_r'])
+
+def custo_gateway(receita, par):
+    return np.asarray(receita, dtype=float) * par['taxa_gateway']
+
+def liquido_plantao_base(bruto, rbt12, faixas=None):
+    bruto = np.asarray(bruto, dtype=float)
+    return bruto * (1.0 - aliquota_simples_anexo3(rbt12, faixas))

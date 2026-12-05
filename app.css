@@ -1,0 +1,54 @@
+:root{--papel:#f4f0e6;--folha:#fffdf7;--tinta:#1d2320;--suave:#565f58;--linha:#cfc6b0;--acento:#0d5c52;--sobre:#fff;--bom:#1c6b3c;--ruim:#a4361f;
+--titulo:"Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif;--texto:"Avenir Next","Segoe UI",system-ui,sans-serif}
+@media (prefers-color-scheme:dark){:root{--papel:#121614;--folha:#1a201d;--tinta:#e8e4d8;--suave:#a5ada5;--linha:#37413b;--acento:#6fd0bd;--sobre:#08201c;--bom:#7fd39c;--ruim:#ff9a80;color-scheme:dark}}
+:root[data-tema=claro]{--papel:#f4f0e6;--folha:#fffdf7;--tinta:#1d2320;--suave:#565f58;--linha:#cfc6b0;--acento:#0d5c52;--sobre:#fff;--bom:#1c6b3c;--ruim:#a4361f;color-scheme:light}
+:root[data-tema=escuro]{--papel:#121614;--folha:#1a201d;--tinta:#e8e4d8;--suave:#a5ada5;--linha:#37413b;--acento:#6fd0bd;--sobre:#08201c;--bom:#7fd39c;--ruim:#ff9a80;color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:var(--papel);color:var(--tinta);font:1rem/1.55 var(--texto)}
+header,main,footer{max-width:44rem;margin:0 auto;padding:0 1.1rem}
+header{display:flex;justify-content:space-between;align-items:center;padding-top:1rem;gap:1rem}
+.marca{font:italic 1.1rem var(--titulo);margin:0}
+h1{font:600 clamp(2rem,1.3rem + 3.5vw,3.3rem)/1.08 var(--titulo);letter-spacing:-.015em;margin:2rem 0 .8rem;text-wrap:balance}
+h2{font:600 1.45rem var(--titulo);display:flex;gap:.7rem;align-items:baseline;margin:0 0 .8rem}
+h2 span{font-style:italic;color:var(--acento);font-size:2.2rem;line-height:1}
+h3{font:600 1.15rem var(--titulo);margin:1.6rem 0 .4rem}
+section{border-top:1px solid var(--linha);padding:1.8rem 0}
+.abertura{border:0;padding-top:0}
+.linha{display:flex;flex-wrap:wrap;gap:.6rem;margin:.8rem 0}
+button,.botao{font:600 1rem var(--texto);min-height:2.9rem;padding:.6rem 1.2rem;border-radius:.3rem;border:2px solid var(--acento);background:var(--acento);color:var(--sobre);cursor:pointer;display:inline-flex;align-items:center;justify-content:center}
+button:hover,.botao:hover{filter:brightness(1.12)}
+button:disabled{opacity:.45;cursor:not-allowed}
+.secundario,.discreto{background:transparent;color:var(--acento)}
+.discreto{border-color:var(--linha);font-weight:400;font-size:.9rem}
+.perigo{background:transparent;border-color:var(--ruim);color:var(--ruim)}
+:focus-visible,.botao:focus-within{outline:3px solid var(--acento);outline-offset:3px}
+.oculto{position:absolute;opacity:0;width:1px;height:1px}
+label{display:block;margin:.8rem 0;font-weight:600}
+input:not([type=range],[type=checkbox],[type=file]),textarea,select{display:block;width:100%;margin-top:.3rem;padding:.65rem;font:1rem var(--texto);font-weight:400;background:var(--folha);color:var(--tinta);border:1px solid var(--linha);border-radius:.3rem}
+input[type=range]{width:100%;accent-color:var(--acento);min-height:2.4rem}
+input[type=checkbox]{width:1.2rem;height:1.2rem;accent-color:var(--acento);vertical-align:middle;margin-right:.4rem}
+.marcar{font-weight:400}
+.pergunta{background:var(--folha);border-left:4px solid var(--acento);padding:.8rem 1rem;margin:.8rem 0}
+.pergunta label{margin:0}
+.pergunta output{display:block;font:600 1.6rem var(--titulo)}
+.nota,small{color:var(--suave);font-size:.9rem}
+.aviso{border-left:4px solid var(--ruim);padding-left:.8rem}
+summary{cursor:pointer;color:var(--acento);padding:.5rem 0;font-weight:600}
+.grade{display:grid;gap:0 1rem;grid-template-columns:repeat(auto-fit,minmax(14rem,1fr))}
+progress{width:100%;height:.7rem;accent-color:var(--acento)}
+#erro{color:var(--ruim);font-weight:600;overflow-wrap:anywhere}
+.placar{display:grid;grid-template-columns:repeat(auto-fit,minmax(15rem,1fr));gap:1rem}
+.placar div{background:var(--folha);border-top:6px solid var(--bom);padding:1rem}
+.placar .ruim{border-color:var(--ruim)}
+.placar p{margin:0}
+.placar strong{display:block;font:600 2.3rem/1.2 var(--titulo);color:var(--bom)}
+.placar .ruim strong{color:var(--ruim)}
+.rolar{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:.92rem}
+th,td{text-align:left;padding:.5rem;border-bottom:1px solid var(--linha);vertical-align:top}
+.fala{margin:.8rem 0;padding:.8rem 1rem;border-radius:.4rem;background:var(--folha);white-space:pre-wrap;overflow-wrap:anywhere}
+.fala.eu{margin-left:2rem;border:1px solid var(--acento)}
+.proposta{white-space:normal}
+footer{padding-bottom:3rem;color:var(--suave);font-size:.9rem}
+[hidden]{display:none!important}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}

@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' https://cdn.jsdelivr.net/pyodide/v314.0.8/full/ 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https://cdn.jsdelivr.net/pyodide/v314.0.8/full/ https://openrouter.ai; base-uri 'none'; form-action 'none'; object-src 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Simulador de renda</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="app.css">
+<script src="tema.js"></script>
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<header>
+  <p class="marca">Simulador de renda</p>
+  <button type="button" id="tema" class="discreto">Claro / escuro</button>
+</header>
+<main>
+  <section class="abertura">
+    <h1>Qual é a chance de o seu plano dar certo?</h1>
+    <p>O simulador sorteia milhares de futuros possíveis e conta em quantos você chega à meta e em quantos a dívida passa do que você aceita. Tudo roda neste aparelho.</p>
+  </section>
+
+  <section aria-labelledby="t1">
+    <h2 id="t1"><span>1</span> Seus dados</h2>
+    <p>Escolha o seu arquivo de parâmetros. Ele fica guardado só neste navegador.</p>
+    <div class="linha">
+      <label class="botao">Abrir meu arquivo<input type="file" id="arquivo" accept=".json,application/json" class="oculto"></label>
+      <button type="button" id="exemplo" class="secundario">Usar exemplo fictício</button>
+    </div>
+    <p id="estado-dados" role="status" class="nota">Nenhum arquivo carregado.</p>
+  </section>
+
+  <section aria-labelledby="t2">
+    <h2 id="t2"><span>2</span> Suas escolhas</h2>
+    <div id="controles"><p class="nota">Carregue os dados para ver as perguntas.</p></div>
+    <label class="marcar"><input type="checkbox" id="rapido" checked> Modo rápido (menos futuros sorteados, resposta aproximada)</label>
+    <details>
+      <summary>Opções avançadas</summary>
+      <div class="grade">
+        <label>Futuros por plano (N), vazio = automático<input type="number" id="n" min="64" max="99999" inputmode="numeric"></label>
+        <label>Semente do sorteio<input type="number" id="semente" value="1" min="0" inputmode="numeric"></label>
+      </div>
+      <label>Ajustes extras, um por linha (chave=valor)<textarea id="extras" rows="4" spellcheck="false"></textarea></label>
+      <p class="nota">Ajustes aceitos pelo assistente aparecem abaixo. O arquivo original nunca é alterado.</p>
+      <ul id="ajustes"></ul>
+      <button type="button" id="limpar-ajustes" class="secundario">Desfazer todos os ajustes</button>
+    </details>
+    <div class="linha">
+      <button type="button" id="rodar" disabled>Simular</button>
+      <button type="button" id="cancelar" class="secundario" hidden>Cancelar</button>
+    </div>
+    <div id="andamento" hidden>
+      <progress id="barra" max="100"></progress>
+      <p id="fase" role="status"></p>
+    </div>
+    <p id="erro" role="alert"></p>
+  </section>
+
+  <section aria-labelledby="t3" id="saida" hidden>
+    <h2 id="t3"><span>3</span> Resposta</h2>
+    <div class="placar">
+      <div class="bom"><p>Chance de chegar à meta</p><strong id="p-meta"></strong><small id="ic-meta"></small></div>
+      <div class="ruim"><p>Chance de ruína</p><strong id="p-ruina"></strong><small id="ic-ruina"></small></div>
+    </div>
+    <p id="aviso" class="aviso" hidden></p>
+    <h3>O que fazer</h3>
+    <ol id="acoes"></ol>
+    <p id="detalhes" class="nota"></p>
+    <h3>Comparar cenários</h3>
+    <p class="nota">Cada simulação entra na tabela. Mude uma escolha, simule de novo e compare.</p>
+    <div class="rolar"><table><thead><tr><th>Cenário</th><th>Meta</th><th>Ruína</th><th>Plano</th></tr></thead><tbody id="comparacao"></tbody></table></div>
+  </section>
+
+  <section aria-labelledby="t4">
+    <h2 id="t4"><span>4</span> Perguntar ao assistente</h2>
+    <p class="aviso">Ao enviar uma pergunta, seus parâmetros e o último resultado vão para o OpenRouter e para o provedor do modelo. O pedido exige provedores que não coletam dados.</p>
+    <details id="config">
+      <summary>Chave e modelo</summary>
+      <label>Sua chave do OpenRouter<input type="password" id="chave" autocomplete="off" spellcheck="false"></label>
+      <div class="linha">
+        <button type="button" id="salvar-chave" class="secundario">Guardar neste aparelho</button>
+        <button type="button" id="remover-chave" class="secundario">Remover chave</button>
+      </div>
+      <p id="estado-chave" class="nota" role="status"></p>
+      <div class="grade">
+        <label>Modelo<input type="text" id="modelo" spellcheck="false"></label>
+        <label>Máximo de tokens por resposta<input type="number" id="max-tokens" value="2048" min="64" max="4096"></label>
+      </div>
+      <label class="marcar"><input type="checkbox" id="com-codigo" checked> Enviar também o código do modelo (resposta mais precisa, custa mais)</label>
+    </details>
+    <div id="conversa" aria-live="polite"></div>
+    <form id="perguntar">
+      <label>Sua pergunta<textarea id="pergunta" rows="3" required></textarea></label>
+      <div class="linha"><button type="submit" id="enviar">Enviar</button></div>
+    </form>
+    <p id="uso" class="nota"></p>
+  </section>
+
+  <section aria-labelledby="t5">
+    <h2 id="t5">Privacidade</h2>
+    <p>Dados, chave e resultados ficam no armazenamento deste navegador. Outros sites publicados no mesmo endereço-base poderiam lê-los.</p>
+    <button type="button" id="apagar" class="perigo">Apagar dados deste aparelho</button>
+  </section>
+</main>
+<footer><p>Estimativas, não promessas. O erro de sorteio diminui com N; o erro das premissas, não.</p></footer>
+</body>
+</html>
