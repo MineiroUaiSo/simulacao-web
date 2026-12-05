@@ -1,28 +1,201 @@
 // Lógica pura da interface (sem DOM).
 export const TETO_TOKENS = 4096;
 export const MODELO_PADRAO = "anthropic/claude-sonnet-5.5";
+export const EXECUCAO_PADRAO = { horizonte: 12, semente: 1, n: null, rapido: true };
+export const TIPOS = { renda: "Renda", despesa: "Despesa", divida: "Dívida", imprevisto: "Imprevisto" };
+export const EMBUTIDOS = [
+  "plantao_base", "outro_renda", "outro_ajuda", "tele", "at", "viab", "dev", "pericia",
+  "prod", "prep", "outro_tele", "extra", "aluguel", "parcela_familiar", "contas", "gasolina",
+  "cartao", "outro_custo", "saude", "pagador", "gasto_inesperado", "entrada_inesperada",
+];
+const FAIXAS = {
+  min: [0, 1e9], moda: [0, 1e9], max: [0, 1e9], prob: [0, 1], inicio: [1, 600],
+  duracao: [0, 600], rampa: [0, 120], horas: [0, 120], juros: [0, 1],
+};
+const INTEIROS = ["inicio", "duracao", "rampa"];
+const PADRAO_ITEM = { ativo: true, prob: 1, inicio: 1, duracao: 0, rampa: 0, horas: 0, juros: 0, meta: false };
+const CAMPOS_ITEM = ["id", "tipo", "nome", "ativo", "meta", ...Object.keys(FAIXAS)];
 
 const tem = (o, k) => o != null && Object.prototype.hasOwnProperty.call(o, k);
+const numero = (v) => typeof v === "number" && Number.isFinite(v);
+const exigir = (c, m) => { if (!c) throw new Error(m); };
+const copia = (x) => structuredClone(x);
 
-export function valorAtual(cfg, chave) {
-  const [id, campo] = String(chave).split(".");
-  if (!campo && tem(cfg.duvidas, id)) return cfg.duvidas[id].valor;
-  if (!tem(cfg.parametros, id)) return undefined;
-  const { dist, valores } = cfg.parametros[id];
-  if (campo) return tem(valores, campo) ? valores[campo] : undefined;
-  if (dist === "fixo") return valores.valor;
-  if (dist === "bern") return valores.p;
-  return valores;
+export function validarItem(b) {
+  exigir(b && typeof b === "object", "Item inválido.");
+  const estranhos = Object.keys(b).filter((k) => !CAMPOS_ITEM.includes(k));
+  exigir(!estranhos.length, `Campo desconhecido no item: ${estranhos.join(", ")}.`);
+  exigir(typeof b.nome === "string" && b.nome.trim() && b.nome.length <= 60, "Dê um nome de até 60 letras.");
+  exigir(tem(TIPOS, b.tipo), `Tipo inválido: ${b.tipo}.`);
+  exigir(typeof b.id === "string" && /^[a-z0-9_-]{1,40}$/.test(b.id), "Identificador inválido.");
+  exigir(typeof b.ativo === "boolean" && typeof b.meta === "boolean", `${b.nome}: sim/não inválido.`);
+  for (const [campo, [menor, maior]] of Object.entries(FAIXAS)) {
+    exigir(numero(b[campo]) && b[campo] >= menor && b[campo] <= maior, `${b.nome}: ${campo} deve ficar entre ${menor} e ${maior}.`);
+    exigir(!INTEIROS.includes(campo) || Number.isInteger(b[campo]), `${b.nome}: ${campo} deve ser inteiro.`);
+  }
+  exigir(b.min <= b.moda && b.moda <= b.max, `${b.nome}: use mínimo ≤ provável ≤ máximo.`);
+  exigir(b.tipo !== "divida" || b.duracao >= 1, `${b.nome}: informe o número de parcelas da dívida.`);
+  return b;
 }
 
-export function fundirAjustes(atuais, novos) {
-  const mapa = new Map(atuais.map((a) => [a.chave, a.valor]));
-  for (const n of novos) mapa.set(n.chave, n.valor);
-  return [...mapa].map(([chave, valor]) => ({ chave, valor }));
+const novoId = () => `u${globalThis.crypto.randomUUID().slice(0, 12)}`;
+
+// Segue "a.b.c" só por propriedades próprias; devolve [pai, última chave].
+function localizar(raiz, partes, chave) {
+  let pai = raiz;
+  for (const p of partes.slice(0, -1)) {
+    exigir(tem(pai, p) && pai[p] && typeof pai[p] === "object", `Chave desconhecida: ${chave}.`);
+    pai = pai[p];
+  }
+  exigir(tem(pai, partes.at(-1)), `Chave desconhecida: ${chave}.`);
+  return [pai, partes.at(-1)];
 }
 
-export const paraSets = (ajustes) =>
-  ajustes.map((a) => `${a.chave}=${JSON.stringify(a.valor)}`);
+function mesmoFormato(novo, atual) {
+  if (atual === null) return novo === null || numero(novo);
+  if (typeof atual === "number") return numero(novo);
+  if (typeof atual !== "object") return typeof novo === typeof atual && String(novo).length <= 200;
+  if (Array.isArray(atual)) {
+    return Array.isArray(novo) && novo.length <= 200 &&
+      (!atual.length || novo.every((v) => mesmoFormato(v, atual[0])));
+  }
+  return novo && typeof novo === "object" && !Array.isArray(novo) &&
+    Object.keys(novo).length === Object.keys(atual).length &&
+    Object.keys(atual).every((k) => tem(novo, k) && mesmoFormato(novo[k], atual[k]));
+}
+
+function conferirDistribuicao(id, { dist, valores: v }) {
+  const ordem = {
+    tri: ["min", "moda", "max"], pert: ["min", "moda", "max"], ln_trunc: ["min", "moda", "max"],
+    normal_trunc: ["min", "mediana", "max"], ln_quantis: ["p10", "p50", "p90"], uniforme: ["min", "max"],
+  }[dist] || [];
+  for (let i = 1; i < ordem.length; i++) exigir(v[ordem[i - 1]] <= v[ordem[i]], `${id}: use ${ordem.join(" ≤ ")}.`);
+  if (dist === "bern") exigir(v.p >= 0 && v.p <= 1, `${id}: a chance vai de 0 a 1.`);
+  if (dist === "ln_quantis") exigir(v.p10 > 0, `${id}: p10 deve ser maior que zero.`);
+  if (dist === "ln_trunc") exigir(v.moda > 0, `${id}: o provável deve ser maior que zero.`);
+}
+
+// Chave: "dúvida[.campo]" ou "parâmetro[.campo...]"; "param:" força o parâmetro.
+export function resolver(cfg, chave) {
+  const forcado = String(chave).startsWith("param:");
+  const [id, ...resto] = String(chave).replace(/^param:/, "").split(".");
+  if (!forcado && tem(cfg.duvidas, id)) {
+    const [pai, k] = localizar(cfg.duvidas[id], ["valor", ...resto], chave);
+    return { pai, k, id, duvida: resto.length ? null : cfg.duvidas[id] };
+  }
+  exigir(tem(cfg.parametros, id), `Chave desconhecida: ${chave}.`);
+  const spec = cfg.parametros[id];
+  const curto = { fixo: "valor", bern: "p" }[spec.dist];
+  const partes = resto.length ? resto : curto ? [curto] : null;
+  exigir(partes, `${chave}: indique o campo (${Object.keys(spec.valores).join(", ")}).`);
+  const [pai, k] = localizar(spec.valores, partes, chave);
+  return { pai, k, id, spec };
+}
+
+function definir(cfg, chave, valor, tocados) {
+  const alvo = resolver(cfg, chave);
+  const antes = alvo.pai[alvo.k];
+  exigir(mesmoFormato(valor, antes), `${chave}: valor de formato inválido.`);
+  if (alvo.duvida && typeof antes === "string") {
+    const aceitos = [antes, alvo.duvida.valor_padrao, ...(alvo.duvida.alternativas || [])];
+    exigir(aceitos.includes(valor), `${chave}: aceitos ${aceitos.filter(Boolean).join(", ")}.`);
+  }
+  alvo.pai[alvo.k] = copia(valor);
+  if (alvo.spec) tocados.set(alvo.id, alvo.spec);
+  return antes;
+}
+
+const ver = (v) => (typeof v === "boolean" ? (v ? "sim" : "não") : JSON.stringify(v));
+
+export function resumoItem(b) {
+  return `${TIPOS[b.tipo]} "${b.nome}": ${b.min} / ${b.moda} / ${b.max}, chance ${Math.round(b.prob * 100)}%, ` +
+    `mês ${b.inicio}, duração ${b.duracao || "até o fim"}, rampa ${b.rampa}, ${b.horas} h/sem` +
+    `${b.tipo === "divida" ? `, juros ${(b.juros * 100).toFixed(2)}% ao mês` : ""}` +
+    `${b.tipo === "renda" ? `, ${b.meta ? "conta" : "não conta"} na meta` : ""}${b.ativo ? "" : " (desligado)"}`;
+}
+
+const OPERACOES = {
+  adicionar(s, { item }) {
+    exigir(s.cfg.blocos.length < 100, "Limite de 100 itens.");
+    const novo = validarItem({ ...PADRAO_ITEM, ...item, id: novoId() });
+    s.cfg.blocos.push(novo);
+    s.linhas.push({ rotulo: "Novo item", chave: novo.id, antes: "(não existia)", depois: resumoItem(novo) });
+  },
+  editar(s, { id, campos }) {
+    const i = s.cfg.blocos.findIndex((b) => b.id === id);
+    exigir(i >= 0, `Item não encontrado: ${id}.`);
+    const velho = s.cfg.blocos[i];
+    const novo = validarItem({ ...velho, ...campos, id });
+    s.cfg.blocos[i] = novo;
+    s.linhas.push({ rotulo: velho.nome, antes: resumoItem(velho), depois: resumoItem(novo) });
+  },
+  duplicar(s, { id }) {
+    const b = s.cfg.blocos.find((x) => x.id === id);
+    exigir(b, `Item não encontrado: ${id}.`);
+    const { id: _, ...resto } = b;
+    OPERACOES.adicionar(s, { item: { ...resto, nome: `${b.nome} (cópia)`.slice(0, 60) } });
+  },
+  remover(s, { id }) {
+    const b = s.cfg.blocos.find((x) => x.id === id);
+    exigir(b, `Só itens criados por você podem ser apagados (${id}). Os do plano podem ser desligados.`);
+    s.cfg.blocos = s.cfg.blocos.filter((x) => x.id !== id);
+    s.linhas.push({ rotulo: b.nome, antes: resumoItem(b), depois: "(apagado)" });
+  },
+  ativar(s, { id, ativo }) {
+    exigir(typeof ativo === "boolean", "Informe ligado ou desligado.");
+    if (s.cfg.blocos.some((b) => b.id === id)) return OPERACOES.editar(s, { id, campos: { ativo } });
+    exigir(EMBUTIDOS.includes(id), `Item não encontrado: ${id}.`);
+    const antes = !s.cfg.desligados.includes(id);
+    s.cfg.desligados = s.cfg.desligados.filter((x) => x !== id);
+    if (!ativo) s.cfg.desligados.push(id);
+    s.linhas.push({ rotulo: id, embutido: id, antes: antes ? "ligado" : "desligado", depois: ativo ? "ligado" : "desligado" });
+  },
+  parametro(s, { chave, valor }) {
+    const antes = definir(s.cfg, chave, valor, s.tocados);
+    s.linhas.push({ rotulo: chave, chave, antes: ver(antes), depois: ver(valor) });
+  },
+  execucao(s, { campos }) {
+    const regras = {
+      horizonte: (v) => Number.isInteger(v) && v >= 3 && v <= 120,
+      semente: (v) => Number.isInteger(v) && v >= 0 && v <= 1e9,
+      n: (v) => v === null || (Number.isInteger(v) && v >= 200 && v <= 20000),
+      rapido: (v) => typeof v === "boolean",
+    };
+    for (const [k, v] of Object.entries(campos || {})) {
+      exigir(tem(regras, k) && regras[k](v), `Opção de simulação inválida: ${k} = ${ver(v)}.`);
+      s.linhas.push({ rotulo: `simulação: ${k}`, antes: ver(s.execucao[k]), depois: ver(v) });
+      s.execucao[k] = v;
+    }
+  },
+  simular(s) { s.simular = true; },
+};
+
+// Tudo ou nada; nunca altera os objetos recebidos.
+export function aplicarOps(cfg, execucao, ops) {
+  const s = { cfg: copia(cfg), execucao: { ...execucao }, linhas: [], simular: false, tocados: new Map() };
+  s.cfg.blocos ||= [];
+  s.cfg.desligados ||= [];
+  for (const o of ops) {
+    exigir(tem(OPERACOES, o?.op), `Operação desconhecida: ${o?.op}.`);
+    OPERACOES[o.op](s, o);
+  }
+  for (const [id, spec] of s.tocados) conferirDistribuicao(id, spec);
+  return s;
+}
+
+export function listar(cfg, execucao) {
+  return [
+    "## Itens criados pelo usuário (id: descrição)",
+    ...(cfg.blocos || []).map((b) => `${b.id}: ${resumoItem(b)}`),
+    "## Itens do plano (id: situação)",
+    ...EMBUTIDOS.map((id) => `${id}: ${(cfg.desligados || []).includes(id) ? "desligado" : "ligado"}`),
+    "## Parâmetros",
+    ...Object.entries(cfg.parametros).map(([k, v]) => `${k} (${v.dist}): ${JSON.stringify(v.valores)}`),
+    "## Dúvidas",
+    ...Object.entries(cfg.duvidas).map(([k, v]) => `${k}: ${JSON.stringify(v.valor)}`),
+    `## Simulação\n${JSON.stringify(execucao)}`,
+  ].join("\n");
+}
 
 export function chance(p) {
   if (p == null) return "sem dado";
@@ -48,46 +221,54 @@ export const CREDITOS = {
 export function acoes(campos, mixes) {
   const partes = Object.entries(mixes.fracoes[campos.mix] || {})
     .map(([f, v]) => `${FONTES[f] || f} (${Math.round(v * 100)}%)`);
-  const saida = [partes.length
-    ? `Dedique o tempo de projeto a: ${partes.join(", ")}.`
-    : "Não abra nenhuma fonte nova de renda."];
   const extras = campos.plantoes_extras_mes;
-  saida.push(extras
-    ? `Faça ${extras} plantão${extras > 1 ? "ões" : ""} extra por mês.`.replace("plantãoões", "plantões")
-    : "Não faça plantão extra.");
-  saida.push(campos.marketing_total
-    ? `Invista ${reais(campos.marketing_total)} em divulgação, no total.`
-    : "Não gaste com divulgação.");
+  const saida = [
+    partes.length ? `Dedique o tempo de projeto a: ${partes.join(", ")}.` : "Não abra nenhuma fonte nova de renda.",
+    extras ? `Faça ${extras} ${extras > 1 ? "plantões extras" : "plantão extra"} por mês.` : "Não faça plantão extra.",
+    campos.marketing_total ? `Invista ${reais(campos.marketing_total)} em divulgação, no total.` : "Não gaste com divulgação.",
+  ];
   if (campos.corte_cartao_mes) saida.push(`Corte ${reais(campos.corte_cartao_mes)} por mês no cartão.`);
   if (campos.outro_telemedicina) saida.push("A outra pessoa também faz telemedicina.");
   saida.push(`Se faltar dinheiro no vencimento: ${CREDITOS[campos.credito_dia25] || campos.credito_dia25}.`);
   return saida;
 }
 
-const FERRAMENTA = {
-  type: "function",
-  function: {
-    name: "propor_mudancas",
-    description: "Propõe mudanças nos parâmetros. Nada é aplicado sem o clique do usuário.",
-    parameters: {
-      type: "object",
-      properties: {
-        motivo: { type: "string" },
-        mudancas: {
-          type: "array",
-          items: {
-            type: "object",
-            properties: {
-              chave: { type: "string", description: "id, id.campo ou nome de dúvida" },
-              valor: { description: "novo valor (número, texto, booleano ou objeto)" },
-            },
-            required: ["chave", "valor"],
-          },
-        },
-      },
-      required: ["mudancas"],
-    },
-  },
+const ITEM_ESQUEMA = {
+  tipo: { type: "string", enum: Object.keys(TIPOS) },
+  nome: { type: "string" },
+  min: { type: "number", description: "R$ por mês; em dívida, saldo devedor" },
+  moda: { type: "number", description: "valor mais provável" },
+  max: { type: "number" },
+  prob: { type: "number", description: "0 a 1; em imprevisto, chance por mês" },
+  inicio: { type: "integer", description: "mês de início; 1 é o primeiro mês" },
+  duracao: { type: "integer", description: "meses (parcelas na dívida); 0 até o fim" },
+  rampa: { type: "integer", description: "meses até o valor cheio" },
+  horas: { type: "number", description: "horas por semana" },
+  juros: { type: "number", description: "fração ao mês, só dívida" },
+  meta: { type: "boolean", description: "renda conta para a meta" },
+  ativo: { type: "boolean" },
+};
+const objeto = (properties, required = []) => ({ type: "object", properties, required });
+const f = (name, description, parameters) => ({ type: "function", function: { name, description, parameters } });
+const NOTA = " Só é aplicado quando o usuário clica em Aplicar.";
+const FERRAMENTAS = [
+  f("listar_itens", "Lista itens, parâmetros e opções atuais.", objeto({})),
+  f("adicionar_item", `Cria item de renda, despesa, dívida ou imprevisto.${NOTA}`, objeto(ITEM_ESQUEMA, ["tipo", "nome", "min", "moda", "max"])),
+  f("editar_item", `Muda campos de um item criado pelo usuário.${NOTA}`, objeto({ id: { type: "string" }, campos: objeto(ITEM_ESQUEMA) }, ["id", "campos"])),
+  f("remover_item", `Apaga um item criado pelo usuário.${NOTA}`, objeto({ id: { type: "string" } }, ["id"])),
+  f("ativar_item", `Liga ou desliga um item (criado ou do plano).${NOTA}`, objeto({ id: { type: "string" }, ativo: { type: "boolean" } }, ["id", "ativo"])),
+  f("definir_parametro", `Define um parâmetro ou dúvida (chave ou chave.campo).${NOTA}`, objeto({ chave: { type: "string" }, valor: {} }, ["chave", "valor"])),
+  f("configurar_simulacao", `Opções da simulação.${NOTA}`, objeto({ horizonte: { type: "integer" }, semente: { type: "integer" }, n: { type: ["integer", "null"] }, rapido: { type: "boolean" } })),
+  f("simular", `Roda a simulação.${NOTA}`, objeto({})),
+];
+const PARA_OP = {
+  adicionar_item: (a) => ({ op: "adicionar", item: a }),
+  editar_item: (a) => ({ op: "editar", id: a.id, campos: a.campos }),
+  remover_item: (a) => ({ op: "remover", id: a.id }),
+  ativar_item: (a) => ({ op: "ativar", id: a.id, ativo: a.ativo }),
+  definir_parametro: (a) => ({ op: "parametro", chave: a.chave, valor: a.valor }),
+  configurar_simulacao: (a) => ({ op: "execucao", campos: a }),
+  simular: () => ({ op: "simular" }),
 };
 
 export function montarRequisicao(modelo, mensagens, maxTokens) {
@@ -97,26 +278,24 @@ export function montarRequisicao(modelo, mensagens, maxTokens) {
     max_tokens: Math.max(1, Math.min(Number(maxTokens) || 2048, TETO_TOKENS)),
     provider: { data_collection: "deny" },
     usage: { include: true },
-    tools: [FERRAMENTA],
+    tools: FERRAMENTAS,
   };
 }
 
 export function lerResposta(json) {
   const msg = json?.choices?.[0]?.message || {};
   let texto = typeof msg.content === "string" ? msg.content : "";
-  const mudancas = [];
-  let motivo = "";
-  for (const call of msg.tool_calls || []) {
-    if (call.function?.name !== "propor_mudancas") continue;
+  const ops = [];
+  let listarPedido = false;
+  for (const chamada of msg.tool_calls || []) {
+    const nome = chamada.function?.name;
+    if (nome === "listar_itens") { listarPedido = true; continue; }
     try {
-      const a = JSON.parse(call.function.arguments);
-      motivo = String(a.motivo || "");
-      for (const m of a.mudancas) {
-        if (typeof m.chave === "string" && m.valor !== undefined) mudancas.push({ chave: m.chave, valor: m.valor });
-      }
+      exigir(tem(PARA_OP, nome), "ferramenta desconhecida");
+      ops.push(PARA_OP[nome](JSON.parse(chamada.function.arguments || "{}")));
     } catch {
       texto += "\n[O modelo enviou uma proposta inválida; peça de novo.]";
     }
   }
-  return { texto, motivo, mudancas, uso: json?.usage || null };
+  return { texto, ops, listar: listarPedido, mensagem: msg, uso: json?.usage || null };
 }

@@ -4,106 +4,141 @@
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' https://cdn.jsdelivr.net/pyodide/v314.0.8/full/ 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https://cdn.jsdelivr.net/pyodide/v314.0.8/full/ https://openrouter.ai; base-uri 'none'; form-action 'none'; object-src 'none'">
 <meta name="referrer" content="no-referrer">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Simulador de renda</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>Plano de renda</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="app.css">
 <script src="tema.js"></script>
 <script type="module" src="app.js"></script>
 </head>
 <body>
-<header>
-  <p class="marca">Simulador de renda</p>
-  <button type="button" id="tema" class="discreto">Claro / escuro</button>
-</header>
-<main>
-  <section class="abertura">
-    <h1>Qual é a chance de o seu plano dar certo?</h1>
-    <p>O simulador sorteia milhares de futuros possíveis e conta em quantos você chega à meta e em quantos a dívida passa do que você aceita. Tudo roda neste aparelho.</p>
-  </section>
+<section id="porta">
+  <form id="abrir">
+    <p class="sobre">Simulador de renda</p>
+    <h1>Seu plano está trancado.</h1>
+    <p>Digite a senha que você criou ao publicar. A abertura acontece neste aparelho.</p>
+    <label for="senha">Senha</label>
+    <input type="password" id="senha" autocomplete="current-password" required>
+    <label class="caixa"><input type="checkbox" id="lembrar"> Lembrar neste aparelho</label>
+    <p class="nota">Deixe desmarcado em aparelho emprestado: quem usar o navegador entraria sem senha.</p>
+    <button type="submit" id="entrar">Abrir</button>
+    <p id="erro-porta" class="erro" role="alert"></p>
+  </form>
+</section>
 
-  <section aria-labelledby="t1">
-    <h2 id="t1"><span>1</span> Seus dados</h2>
-    <p>Escolha o seu arquivo de parâmetros. Ele fica guardado só neste navegador.</p>
-    <div class="linha">
-      <label class="botao">Abrir meu arquivo<input type="file" id="arquivo" accept=".json,application/json" class="oculto"></label>
-      <button type="button" id="exemplo" class="secundario">Usar exemplo fictício</button>
-    </div>
-    <p id="estado-dados" role="status" class="nota">Nenhum arquivo carregado.</p>
-  </section>
-
-  <section aria-labelledby="t2">
-    <h2 id="t2"><span>2</span> Suas escolhas</h2>
-    <div id="controles"><p class="nota">Carregue os dados para ver as perguntas.</p></div>
-    <label class="marcar"><input type="checkbox" id="rapido" checked> Modo rápido (menos futuros sorteados, resposta aproximada)</label>
-    <details>
-      <summary>Opções avançadas</summary>
-      <div class="grade">
-        <label>Futuros por plano (N), vazio = automático<input type="number" id="n" min="64" max="99999" inputmode="numeric"></label>
-        <label>Semente do sorteio<input type="number" id="semente" value="1" min="0" inputmode="numeric"></label>
+<div id="app" hidden>
+  <header>
+    <p class="marca">Plano de renda</p>
+    <nav aria-label="Seções">
+      <button type="button" data-aba="painel" aria-current="page">Painel</button>
+      <button type="button" data-aba="premissas">Premissas</button>
+      <button type="button" data-aba="conversa">Conversa</button>
+      <button type="button" data-aba="conta">Conta</button>
+    </nav>
+  </header>
+  <p id="aviso-geral" class="faixa" role="status" hidden></p>
+  <main>
+    <section id="aba-painel" class="aba">
+      <div class="coluna">
+        <div id="numeros" class="numeros"></div>
+        <article class="resultado" aria-labelledby="t-res">
+          <h2 id="t-res">Resultado</h2>
+          <div id="placar" class="placar"></div>
+          <div class="rodar">
+            <label>Até quando<select id="horizonte">
+              <option value="3">3 meses</option><option value="6">6 meses</option><option value="12">1 ano</option>
+              <option value="36">3 anos</option><option value="60">5 anos</option>
+            </select></label>
+            <label class="caixa"><input type="checkbox" id="rapido"> Rápido</label>
+            <button type="button" id="rodar">Simular</button>
+            <button type="button" id="cancelar" class="secundario" hidden>Cancelar</button>
+          </div>
+          <p id="fase" class="nota" role="status"></p>
+          <p id="erro" class="erro" role="alert"></p>
+          <div id="detalhe"></div>
+        </article>
       </div>
-      <label>Ajustes extras, um por linha (chave=valor)<textarea id="extras" rows="4" spellcheck="false"></textarea></label>
-      <p class="nota">Ajustes aceitos pelo assistente aparecem abaixo. O arquivo original nunca é alterado.</p>
-      <ul id="ajustes"></ul>
-      <button type="button" id="limpar-ajustes" class="secundario">Desfazer todos os ajustes</button>
-    </details>
-    <div class="linha">
-      <button type="button" id="rodar" disabled>Simular</button>
-      <button type="button" id="cancelar" class="secundario" hidden>Cancelar</button>
-    </div>
-    <div id="andamento" hidden>
-      <progress id="barra" max="100"></progress>
-      <p id="fase" role="status"></p>
-    </div>
-    <p id="erro" role="alert"></p>
-  </section>
+      <div class="coluna">
+        <div class="titulo"><h2>Seus itens</h2><button type="button" id="novo">+ Adicionar</button></div>
+        <div id="itens"></div>
+      </div>
+    </section>
 
-  <section aria-labelledby="t3" id="saida" hidden>
-    <h2 id="t3"><span>3</span> Resposta</h2>
-    <div class="placar">
-      <div class="bom"><p>Chance de chegar à meta</p><strong id="p-meta"></strong><small id="ic-meta"></small></div>
-      <div class="ruim"><p>Chance de ruína</p><strong id="p-ruina"></strong><small id="ic-ruina"></small></div>
-    </div>
-    <p id="aviso" class="aviso" hidden></p>
-    <h3>O que fazer</h3>
-    <ol id="acoes"></ol>
-    <p id="detalhes" class="nota"></p>
-    <h3>Comparar cenários</h3>
-    <p class="nota">Cada simulação entra na tabela. Mude uma escolha, simule de novo e compare.</p>
-    <div class="rolar"><table><thead><tr><th>Cenário</th><th>Meta</th><th>Ruína</th><th>Plano</th></tr></thead><tbody id="comparacao"></tbody></table></div>
-  </section>
+    <section id="aba-premissas" class="aba" hidden>
+      <h2>Todas as premissas</h2>
+      <p class="nota">Toque num grupo para ver e mudar. O que muda é salvo na hora, cifrado, só neste aparelho.</p>
+      <label for="busca">Procurar</label>
+      <input type="search" id="busca" placeholder="aluguel, meta, juros…">
+      <div id="premissas"></div>
+    </section>
 
-  <section aria-labelledby="t4">
-    <h2 id="t4"><span>4</span> Perguntar ao assistente</h2>
-    <p class="aviso">Ao enviar uma pergunta, seus parâmetros e o último resultado vão para o OpenRouter e para o provedor do modelo. O pedido exige provedores que não coletam dados.</p>
-    <details id="config">
-      <summary>Chave e modelo</summary>
-      <label>Sua chave do OpenRouter<input type="password" id="chave" autocomplete="off" spellcheck="false"></label>
+    <section id="aba-conversa" class="aba" hidden>
+      <h2>Conversa com a IA</h2>
+      <p class="nota">A IA recebe seus dados e documentos. Eles vão para o OpenRouter com coleta de dados recusada. Nada muda sem você tocar em Aplicar.</p>
+      <div id="falas" aria-live="polite"></div>
+      <form id="perguntar">
+        <label for="pergunta">Pergunte ou peça uma mudança</label>
+        <textarea id="pergunta" rows="3" placeholder="Ex.: adicione uma renda de aulas e simule"></textarea>
+        <button type="submit" id="enviar">Enviar</button>
+        <p id="uso" class="nota"></p>
+      </form>
+    </section>
+
+    <section id="aba-conta" class="aba" hidden>
+      <h2>Chave da IA</h2>
+      <p id="estado-chave" class="nota"></p>
+      <label for="chave">Chave do OpenRouter</label>
+      <input type="password" id="chave" autocomplete="off">
+      <div class="linha"><button type="button" id="salvar-chave">Salvar chave</button><button type="button" id="remover-chave" class="secundario">Remover</button></div>
+      <label for="modelo">Modelo</label>
+      <input type="text" id="modelo">
+      <label for="max-tokens">Máximo de tokens por resposta</label>
+      <input type="number" id="max-tokens" value="2048" min="256" max="4096">
+      <label class="caixa"><input type="checkbox" id="com-codigo"> Enviar também o código do modelo (mais caro)</label>
+      <h2>Seus dados</h2>
       <div class="linha">
-        <button type="button" id="salvar-chave" class="secundario">Guardar neste aparelho</button>
-        <button type="button" id="remover-chave" class="secundario">Remover chave</button>
+        <button type="button" id="exportar" class="secundario">Exportar mudanças</button>
+        <button type="button" id="reverter" class="secundario">Voltar à base publicada</button>
+        <button type="button" id="travar" class="secundario">Travar</button>
+        <button type="button" id="apagar" class="perigo">Apagar deste aparelho</button>
       </div>
-      <p id="estado-chave" class="nota" role="status"></p>
-      <div class="grade">
-        <label>Modelo<input type="text" id="modelo" spellcheck="false"></label>
-        <label>Máximo de tokens por resposta<input type="number" id="max-tokens" value="2048" min="64" max="4096"></label>
-      </div>
-      <label class="marcar"><input type="checkbox" id="com-codigo" checked> Enviar também o código do modelo (resposta mais precisa, custa mais)</label>
-    </details>
-    <div id="conversa" aria-live="polite"></div>
-    <form id="perguntar">
-      <label>Sua pergunta<textarea id="pergunta" rows="3" required></textarea></label>
-      <div class="linha"><button type="submit" id="enviar">Enviar</button></div>
-    </form>
-    <p id="uso" class="nota"></p>
-  </section>
+      <h2>Aparência</h2>
+      <button type="button" id="tema" class="secundario">Claro / escuro</button>
+    </section>
+  </main>
+</div>
 
-  <section aria-labelledby="t5">
-    <h2 id="t5">Privacidade</h2>
-    <p>Dados, chave e resultados ficam no armazenamento deste navegador. Outros sites publicados no mesmo endereço-base poderiam lê-los.</p>
-    <button type="button" id="apagar" class="perigo">Apagar dados deste aparelho</button>
-  </section>
-</main>
-<footer><p>Estimativas, não promessas. O erro de sorteio diminui com N; o erro das premissas, não.</p></footer>
+<dialog id="editor" aria-labelledby="t-editor">
+  <form id="form-item" method="dialog" novalidate>
+    <h2 id="t-editor">Item</h2>
+    <label>Tipo<select name="tipo"><option value="renda">Renda</option><option value="despesa">Despesa</option><option value="divida">Dívida</option><option value="imprevisto">Imprevisto</option></select></label>
+    <label>Nome<input name="nome" maxlength="60" autocomplete="off"></label>
+    <fieldset class="tres">
+      <legend id="legenda-valor">Valor por mês (R$)</legend>
+      <label>Mínimo<input name="min" type="number" step="any" inputmode="decimal"></label>
+      <label>Provável<input name="moda" type="number" step="any" inputmode="decimal"></label>
+      <label>Máximo<input name="max" type="number" step="any" inputmode="decimal"></label>
+    </fieldset>
+    <div class="dois">
+      <label><span id="rotulo-prob">Chance de acontecer (%)</span><input name="prob" type="number" step="any" inputmode="decimal"></label>
+      <label>Começa em<select name="inicio"></select></label>
+      <label><span id="rotulo-duracao">Dura (meses, 0 = sem fim)</span><input name="duracao" type="number" inputmode="numeric"></label>
+      <label data-de="renda despesa">Meses até o valor cheio<input name="rampa" type="number" inputmode="numeric"></label>
+      <label data-de="renda despesa divida">Horas por semana<input name="horas" type="number" step="any" inputmode="decimal"></label>
+      <label data-de="divida">Juros ao mês (%)<input name="juros" type="number" step="any" inputmode="decimal"></label>
+    </div>
+    <label class="caixa" data-de="renda"><input name="meta" type="checkbox"> Conta para a meta</label>
+    <label class="caixa"><input name="ativo" type="checkbox"> Ligado</label>
+    <p id="nota-item" class="nota"></p>
+    <p id="erro-item" class="erro" role="alert"></p>
+    <div class="linha">
+      <button type="submit">Salvar</button>
+      <button type="button" id="duplicar" class="secundario">Duplicar</button>
+      <button type="button" id="excluir" class="perigo">Excluir</button>
+      <button type="button" id="fechar" class="secundario">Fechar</button>
+    </div>
+  </form>
+</dialog>
 </body>
 </html>

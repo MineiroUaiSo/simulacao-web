@@ -2,6 +2,7 @@ from calendar import monthrange
 from dataclasses import dataclass
 from datetime import date, timedelta
 import numpy as np
+from simrenda import blocos
 from simrenda.calendario import ajustar_vencimento, dia_de_pagamento
 from simrenda.fase_mensal import Grade, dias_de_fatura, fator_aluguel, indice_mensal, passo_do_mes
 from simrenda.parametros import duvida, estrutura
@@ -133,10 +134,16 @@ def _outro(c):
     ajuda = estrutura(c.cfg, 'outro_ajuda')
     if duvida(c.cfg, 'outro_ajuda_devolve_meses'):
         raise NotImplementedError('devolução da ajuda não modelada (D7)')
+    fora = blocos.desligados(c.cfg)
+    if 'outro_ajuda' in fora:
+        ajuda = {**ajuda, 'valor': 0}
     c.lancar('renda_outras', date.fromisoformat(ajuda['data']), ajuda['valor'])
     if duvida(c.cfg, 'escopo') == 'individual':
         return
-    _outro_renda(c, ajuda['valor'])
+    if 'outro_renda' not in fora:
+        _outro_renda(c, ajuda['valor'])
+    if 'outro_custo' in fora:
+        return
     dia = c.cfg['parametros']['outro_custo_mes']['valores']['dia']
     for m in c.meses:
         if m >= c.par['outro_custo_mes_inicial'][0]:
@@ -165,12 +172,18 @@ def _fixas(c):
     aluguel = estrutura(c.cfg, 'aluguel')['valor']
     contas = estrutura(c.cfg, 'contas')
     reajuste = fator_aluguel(c.cfg, c.passos, c.macro)
+    fora = blocos.desligados(c.cfg)
     for m in c.meses:
         if m < _primeiro_mes_fixas(c):
             continue
-        c.pagar_em('essenciais', c.data(m, venc['aluguel']), aluguel * reajuste[m - 1])
-        c.pagar_em('essenciais', c.data(m, venc['familiar']), _parcela_familiar(c, m))
-        c.pagar_em('essenciais', c.data(m, venc['contas']), sum(contas['itens'].values()) * c.precos[m - 1])
+        if 'aluguel' not in fora:
+            c.pagar_em('essenciais', c.data(m, venc['aluguel']), aluguel * reajuste[m - 1])
+        if 'parcela_familiar' not in fora:
+            c.pagar_em('essenciais', c.data(m, venc['familiar']), _parcela_familiar(c, m))
+        if 'contas' not in fora:
+            c.pagar_em('essenciais', c.data(m, venc['contas']), sum(contas['itens'].values()) * c.precos[m - 1])
+        if 'gasolina' in fora:
+            continue
         gasolina = contas['gasolina_diluida'] * c.precos[m - 1]
         if venc['gasolina'] == 'diluida':
             _gasolina(c, m, gasolina)
@@ -190,7 +203,8 @@ def _cartao(c, corte, rng):
                 z = rng.standard_normal(c.n)
                 valor = valor * ruido['mediana'] * np.exp(ruido['desvio_mensal'] * z)
         valor = valor * c.precos[m - 1] + _variacao_usd(c, m)
-        c.pagar_em('cartao', c.data(m, dia), np.maximum(valor, 0))
+        if 'cartao' not in blocos.desligados(c.cfg):
+            c.pagar_em('cartao', c.data(m, dia), np.maximum(valor, 0))
 
 def _variacao_usd(c, m):
     if m <= estrutura(c.cfg, 'fase_mensal')['mes_base_precos']:
@@ -198,6 +212,11 @@ def _variacao_usd(c, m):
     cambio = c.macro.cambio
     delta = cambio[:, passo_do_mes(c.passos, m)] - cambio[:, 0]
     return c.par['assinaturas_usd'] * delta * (1 + c.par['iof_cambio'])
+
+def construtor(cfg, par, passos, agenda):
+    c = _Construtor(cfg, par, passos, None, {})
+    c.agenda = agenda
+    return c
 
 def datas_de_fatura(cfg, passos):
     vazio = {'caixa_inicial': np.zeros(1)}
@@ -209,7 +228,7 @@ def datas_de_fatura(cfg, passos):
 
 def montar(cfg, par, passos, macro, corte, rng, opcoes):
     c = _Construtor(cfg, par, passos, macro, opcoes)
-    if not opcoes.get('sem_renda_plantao'):
+    if not (opcoes.get('sem_renda_plantao') or 'plantao_base' in blocos.desligados(cfg)):
         _renda_plantao(c)
     if not opcoes.get('sem_outro'):
         _outro(c)

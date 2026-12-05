@@ -1,12 +1,8 @@
 import * as L from "./logic.js";
+import * as C from "./cofre.js";
 
 const $ = (id) => document.getElementById(id);
-const P = "simweb.";
-const guardar = (k, v) => localStorage.setItem(P + k, typeof v === "string" ? v : JSON.stringify(v));
-const ler = (k) => localStorage.getItem(P + k);
-const lerJson = (k, padrao) => {
-  try { return JSON.parse(ler(k)) ?? padrao; } catch { return padrao; }
-};
+const CHAVE_ESTADO = "sim2.estado";
 const el = (tag, texto, classe) => {
   const e = document.createElement(tag);
   if (texto != null) e.textContent = texto;
@@ -14,360 +10,675 @@ const el = (tag, texto, classe) => {
   return e;
 };
 
-let texto = ler("parametros");
-let cfg = null;
-let ajustes = lerJson("ajustes", []);
-let historico = lerJson("historico", []);
-let ultimo = lerJson("ultimo", null);
+let base = null;       // conteúdo decifrado do site (só memória)
+let estado = null;     // cópia de trabalho do usuário (gravada cifrada)
+let cofre = null;      // { chave, cabecalho } do estado
+let nomes = new Map(); // chave -> nome em português
 let conversa = [];
 let trabalhador = null;
 let seq = 0;
 let ocupado = null;
-let gasto = { entrada: 0, saida: 0, custo: 0 };
+let gravacao = Promise.resolve();
 
-// ---------- motor ----------
-function pedir(acao, dados, aoProgresso) {
-  trabalhador ||= new Worker("worker.js", { type: "module" });
-  const id = ++seq;
+// ---------- chaves lembradas ----------
+function banco(modo, acao) {
   return new Promise((ok, falha) => {
-    const ouvir = ({ data }) => {
-      if (data.id !== undefined && data.id !== id) return;
-      if (data.tipo === "fim" || data.tipo === "erro") {
-        trabalhador.removeEventListener("message", ouvir);
-        ocupado = null;
-        data.tipo === "fim" ? ok(data.dados) : falha(new Error(data.texto));
-      } else aoProgresso?.(data);
+    const pedido = indexedDB.open("sim2", 1);
+    pedido.onupgradeneeded = () => pedido.result.createObjectStore("k");
+    pedido.onerror = () => falha(pedido.error);
+    pedido.onsuccess = () => {
+      const t = pedido.result.transaction("k", modo);
+      const r = acao(t.objectStore("k"));
+      t.oncomplete = () => { pedido.result.close(); ok(r.result); };
+      t.onerror = () => falha(t.error);
     };
-    ocupado = () => falha(new Error("Simulação cancelada."));
-    trabalhador.addEventListener("message", ouvir);
-    trabalhador.addEventListener("error", () => falha(new Error("Não consegui carregar o motor. Verifique a internet.")), { once: true });
-    trabalhador.postMessage({ id, acao, cfg: texto, ...dados });
   });
 }
+const lembradas = () => banco("readonly", (s) => s.get("chaves")).catch(() => null);
+const lembrar = (v) => banco("readwrite", (s) => s.put(v, "chaves"));
+const esquecer = () => banco("readwrite", (s) => s.delete("chaves")).catch(() => {});
 
-// ---------- perguntas básicas ----------
-const PERGUNTAS = [
-  { chave: "meta_valor", titulo: "Quanto de renda nova por mês você quer alcançar?", ajuda: "É a meta que o simulador tenta bater.", fmt: L.reais },
-  { chave: "perda_maxima", titulo: "Até quanto de dívida você aguenta?", ajuda: "Passar disso conta como ruína.", fmt: L.reais },
-  { chave: "teto_horas_semana", titulo: "Máximo de horas de trabalho por semana?", ajuda: "Soma trabalho atual e projetos novos.", fmt: (v) => `${v} h`, min: 30, max: 90 },
-  { chave: "caixa_inicial", titulo: "Quanto dinheiro você tem guardado hoje?", ajuda: "Dinheiro disponível no começo.", fmt: L.reais },
-  { chave: "ruina_maxima_aceita", titulo: "Que risco de ruína você aceita no plano recomendado?", ajuda: "Menor é mais cauteloso.", fmt: (v) => `${Math.round(v * 100)}%`, min: 0.01, max: 0.6, passo: 0.01 },
+// ---------- estado ----------
+function gravar() {
+  const copia = structuredClone(estado);
+  gravacao = gravacao
+    .then(async () => localStorage.setItem(CHAVE_ESTADO, JSON.stringify(await C.cifrar(cofre.chave, cofre.cabecalho, copia))))
+    .catch(() => avisar("Não consegui salvar neste aparelho (armazenamento cheio ou bloqueado)."));
+}
+const avisar = (t) => { $("aviso-geral").textContent = t; $("aviso-geral").hidden = !t; };
+
+async function versaoDe(cfg) {
+  const h = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(cfg)));
+  return [...new Uint8Array(h).slice(0, 8)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+const estadoNovo = async (antes) => ({
+  cfg: structuredClone(base.cfg), execucao: { ...L.EXECUCAO_PADRAO }, historico: [], ultimo: null,
+  chave: antes?.chave || "", modelo: antes?.modelo || L.MODELO_PADRAO, versao: await versaoDe(base.cfg),
+});
+
+function operar(ops) {
+  const r = L.aplicarOps(estado.cfg, estado.execucao, ops);
+  estado = { ...estado, cfg: r.cfg, execucao: r.execucao };
+  gravar();
+  return r;
+}
+
+// ---------- abertura ----------
+async function lerCofreDoSite() {
+  const r = await fetch("dados.cifrado.json", { cache: "no-store" });
+  if (!r.ok) throw new Error("Não encontrei os dados cifrados deste site.");
+  return r.json();
+}
+
+async function entrar(chaveDados, caixa, senha, salvas) {
+  base = await C.abrir(chaveDados, caixa);
+  const guardado = JSON.parse(localStorage.getItem(CHAVE_ESTADO) || "null");
+  let anterior = null;
+  if (salvas) cofre = { chave: salvas.estado, cabecalho: salvas.cabecalho };
+  else {
+    const cabecalho = guardado || C.novoCabecalho();
+    cofre = { chave: await C.derivar(senha, cabecalho), cabecalho };
+  }
+  if (guardado) {
+    try { anterior = await C.abrir(cofre.chave, guardado); } catch {
+      localStorage.setItem(`${CHAVE_ESTADO}.antigo`, JSON.stringify(guardado));
+      cofre = { ...cofre, cabecalho: C.novoCabecalho() };
+      cofre.chave = await C.derivar(senha, cofre.cabecalho);
+      avisar("As mudanças guardadas aqui usavam outra senha. Comecei da base publicada.");
+    }
+  }
+  estado = anterior || (await estadoNovo());
+  if (anterior && anterior.versao !== (await versaoDe(base.cfg))) {
+    avisar("A base publicada mudou. Você continua vendo suas mudanças; em Conta dá para voltar à base nova.");
+  }
+  nomes = new Map([
+    ...base.rotulos.grupos.flatMap((g) => g.campos),
+    ...base.rotulos.itens.map((i) => [i.id, i.nome]),
+  ]);
+  if (localStorage.getItem("simweb.parametros")) {
+    avisar("A versão antiga deixou uma cópia dos seus dados sem senha neste navegador. Em Conta, toque em Apagar deste aparelho.");
+  }
+  $("porta").hidden = true;
+  $("app").hidden = false;
+  $("modelo").value = estado.modelo;
+  estadoChave();
+  desenhar();
+}
+
+async function abrirPorSenha(evento) {
+  evento.preventDefault();
+  const senha = $("senha").value;
+  $("erro-porta").textContent = "";
+  $("entrar").disabled = true;
+  $("entrar").textContent = "Abrindo…";
+  try {
+    const caixa = await lerCofreDoSite();
+    const chave = await C.derivar(senha, caixa);
+    try { await C.abrir(chave, caixa); } catch {
+      throw new Error("Senha incorreta. Confira maiúsculas e espaços e tente de novo.");
+    }
+    await entrar(chave, caixa, senha);
+    if ($("lembrar").checked) {
+      await lembrar({ salt: caixa.salt, dados: chave, estado: cofre.chave, cabecalho: cofre.cabecalho });
+      gravar();
+    }
+    $("senha").value = "";
+  } catch (e) {
+    $("erro-porta").textContent = e.message;
+  }
+  $("entrar").disabled = false;
+  $("entrar").textContent = "Abrir";
+}
+
+async function tentarLembrado() {
+  const salvas = await lembradas();
+  if (!salvas) return;
+  try {
+    const caixa = await lerCofreDoSite();
+    if (caixa.salt !== salvas.salt) throw new Error("republicado");
+    await entrar(salvas.dados, caixa, null, salvas);
+  } catch {
+    await esquecer();
+  }
+}
+
+// ---------- campos de premissas ----------
+const NOME_FOLHA = {
+  min: "mínimo", moda: "provável", max: "máximo", p: "chance (0 a 1)", valor: "valor", p10: "baixo",
+  p50: "meio", p90: "alto", mediana: "mediana", dp: "desvio", dia: "dia", data: "data",
+  itens: "", internet: "internet", energia: "energia", agua: "água", gasolina_diluida: "gasolina por mês",
+  dia_util: "dia útil", fim_de_semana: "fim de semana", por_mes: "mês", depois: "meses seguintes",
+  quantidade: "quantidade", honorario: "honorário", degraus: "degrau", mes: "mês", n_parcelas: "nº de parcelas",
+  horas: "horas", opcoes_por_mes: "opções por mês", assinatura: "na assinatura", entrega: "na entrega",
+  dia_vencimento: "dia do vencimento", dia_fechamento: "dia do fechamento",
+};
+const folhas = (v, caminho = []) =>
+  v && typeof v === "object" && !(Array.isArray(v) && v.every((x) => typeof x !== "object"))
+    ? Object.entries(v).flatMap(([k, x]) => folhas(x, [...caminho, k]))
+    : [[caminho, v]];
+
+// Aceita "param:id", "id" ou "id.campo"; devolve as folhas editáveis.
+function folhasDe(chave) {
+  const forcado = chave.startsWith("param:");
+  const [id, ...resto] = chave.replace(/^param:/, "").split(".");
+  const duvida = !forcado && estado.cfg.duvidas[id] && !estado.cfg.parametros[id];
+  const spec = duvida ? estado.cfg.duvidas[id] : estado.cfg.parametros[id];
+  if (!spec) return [];
+  let raiz = duvida ? spec.valor : spec.valores;
+  for (const p of resto) raiz = raiz?.[p];
+  const prefixo = [(duvida ? "" : "param:") + id, ...resto].join(".");
+  return folhas(raiz).map(([c, v]) => ({
+    chave: [prefixo, ...c].join("."), caminho: c, valor: v, spec: duvida ? spec : null,
+  }));
+}
+
+function nomeDe(chave) {
+  if (nomes.has(chave)) return nomes.get(chave);
+  const partes = chave.split(".");
+  for (let i = partes.length - 1; i > 0; i--) {
+    const pai = partes.slice(0, i).join(".");
+    const nome = nomes.get(pai) || nomes.get(`param:${pai}`);
+    if (nome) return `${nome}: ${partes.slice(i).map((p) => NOME_FOLHA[p] || p).join(" ")}`;
+  }
+  return nomes.get(`param:${chave}`) || chave.replace("param:", "").replaceAll("_", " ");
+}
+
+function entradaDe(f, titulo) {
+  const rotulo = el("label", titulo);
+  let e;
+  const opcoes = f.spec && typeof f.valor === "string" && f.spec.alternativas?.length
+    ? [...new Set([f.valor, f.spec.valor_padrao, ...f.spec.alternativas].filter(Boolean))] : null;
+  if (opcoes) {
+    e = el("select");
+    e.append(...opcoes.map((o) => new Option(o.replaceAll("_", " "), o)));
+  } else {
+    e = el("input");
+    e.type = typeof f.valor === "boolean" ? "checkbox" : typeof f.valor === "number" ? "number" : "text";
+    if (e.type === "number") { e.step = "any"; e.inputMode = "decimal"; }
+  }
+  if (e.type === "checkbox") { e.checked = f.valor; rotulo.className = "caixa"; rotulo.prepend(e); }
+  else {
+    e.value = Array.isArray(f.valor) ? JSON.stringify(f.valor) : f.valor;
+    rotulo.append(e);
+  }
+  e.dataset.chave = f.chave;
+  e.ler = () => {
+    if (e.type === "checkbox") return e.checked;
+    if (typeof f.valor === "number") return e.value.trim() === "" ? NaN : Number(e.value);
+    if (Array.isArray(f.valor)) { try { return JSON.parse(e.value); } catch { return null; } }
+    return e.value;
+  };
+  e.mudou = () => JSON.stringify(e.ler()) !== JSON.stringify(f.valor);
+  e.confirmar = () => { f.valor = e.ler(); };
+  return rotulo;
+}
+
+// Um bloco salva junto tudo o que mudou nele (ex.: mínimo e máximo).
+function blocoDe(chave, titulo) {
+  const lista = folhasDe(chave);
+  if (!lista.length) return null;
+  const caixa = el("fieldset", null, "premissa");
+  const grade = el("div", null, "folhas");
+  const erro = el("p", "", "erro");
+  erro.setAttribute("role", "alert");
+  grade.append(...lista.map((f) => entradaDe(f, f.caminho.map((p) => NOME_FOLHA[p] ?? p.replaceAll("_", " ")).join(" ").trim() || "valor")));
+  caixa.append(el("legend", titulo), grade, erro);
+  caixa.addEventListener("change", () => {
+    const entradas = [...grade.querySelectorAll("[data-chave]")].filter((e) => e.mudou());
+    try {
+      operar(entradas.map((e) => ({ op: "parametro", chave: e.dataset.chave, valor: e.ler() })));
+      entradas.forEach((e) => { e.confirmar(); e.removeAttribute("aria-invalid"); });
+      erro.textContent = "";
+      desenharNumeros();
+    } catch (e) {
+      erro.textContent = `Ainda não salvei. ${e.message}`;
+      entradas.forEach((x) => x.setAttribute("aria-invalid", "true"));
+    }
+  });
+  return caixa;
+}
+
+// ---------- painel ----------
+const NUMEROS = [
+  ["param:meta_valor.valor", "Meta de renda nova (R$)"],
+  ["param:perda_maxima.valor", "Dívida máxima (R$)"],
+  ["param:caixa_inicial.valor", "Guardado hoje (R$)"],
+  ["param:teto_horas_semana.valor", "Teto de horas/semana"],
 ];
 
-const comAjustes = (chave) => ajustes.find((a) => a.chave === chave)?.valor ?? L.valorAtual(cfg, chave);
-
-function ajustar(chave, valor) {
-  ajustes = L.fundirAjustes(ajustes, [{ chave, valor }]);
-  guardar("ajustes", ajustes);
-  mostrarAjustes();
+function desenharNumeros() {
+  $("numeros").replaceChildren(...NUMEROS.flatMap(([chave, titulo]) => folhasDe(chave.replace(/\.valor$/, "")).map((f) => {
+    const r = entradaDe(f, titulo);
+    r.className = "numero";
+    const e = r.querySelector("input");
+    e.addEventListener("change", () => {
+      try { operar([{ op: "parametro", chave: f.chave, valor: e.ler() }]); avisar(""); desenhar(); }
+      catch (x) { avisar(x.message); desenharNumeros(); }
+    });
+    return r;
+  })));
 }
 
-function montarControles() {
-  const alvo = $("controles");
-  alvo.replaceChildren();
-  for (const q of PERGUNTAS) {
-    const atual = comAjustes(q.chave);
-    if (typeof atual !== "number") continue;
-    const caixa = el("div", null, "pergunta");
-    const rotulo = el("label", q.titulo);
-    const saida = el("output", q.fmt(atual));
-    const barra = el("input");
-    barra.type = "range";
-    barra.min = q.min ?? 0;
-    barra.max = q.max ?? Math.max(atual * 3, 999);
-    barra.step = q.passo ?? (q.max ? 1 : "any");
-    barra.value = atual;
-    const arredondar = () => (q.passo || q.max ? Number(barra.value) : Math.round(barra.value / 50) * 50);
-    barra.addEventListener("input", () => (saida.textContent = q.fmt(arredondar())));
-    barra.addEventListener("change", () => ajustar(q.chave, arredondar()));
-    rotulo.append(saida, barra);
-    caixa.append(rotulo, el("small", q.ajuda));
-    alvo.append(caixa);
+function mesNome(m) {
+  const [ano, mes] = estado.cfg.parametros.data_inicio.valores.valor.split("-").map(Number);
+  return new Date(ano, mes - 1 + m - 1, 1).toLocaleDateString("pt-BR", { month: "short", year: "numeric" });
+}
+
+function linhaItem(titulo, subtitulo, ligado, aoLigar, aoAbrir, etiqueta) {
+  const linha = el("div", null, ligado ? "item" : "item desligado");
+  const cabeca = el("div", null, "cabeca");
+  const chave = el("input");
+  chave.type = "checkbox";
+  chave.checked = ligado;
+  chave.setAttribute("aria-label", `Ligar ou desligar ${titulo}`);
+  chave.addEventListener("change", () => aoLigar(chave.checked));
+  const abre = el("button", null, "abre");
+  abre.type = "button";
+  const texto = el("span", titulo);
+  if (etiqueta) texto.append(el("span", etiqueta, "etiqueta"));
+  texto.append(el("small", subtitulo));
+  abre.append(texto);
+  abre.addEventListener("click", () => aoAbrir(linha));
+  cabeca.append(chave, abre);
+  linha.append(cabeca);
+  return linha;
+}
+
+// Mostra o valor provável da primeira premissa do item, com o nome dela.
+function resumoCurto(chave) {
+  const lista = folhasDe(chave);
+  const texto = (v) => (typeof v === "number" ? v.toLocaleString("pt-BR") : String(v));
+  const f = lista.find((x) => ["moda", "p50", "mediana", "valor", "p"].includes(x.caminho.at(-1)));
+  if (f) return `${nomeDe(chave)}: ${texto(f.valor)}`;
+  if (lista.length === 1) return `${nomeDe(chave)}: ${texto(lista[0].valor)}`;
+  return lista.slice(0, 3).map((x) => `${x.caminho.map((p) => NOME_FOLHA[p] ?? p).join(" ").trim()} ${texto(x.valor)}`).join(" · ");
+}
+
+function ligar(id, ativo) {
+  operar([{ op: "ativar", id, ativo }]);
+  desenharItens();
+}
+
+const abertos = new Set();
+function alternarCampos(linha, item) {
+  const aberto = linha.querySelector(".campos");
+  if (aberto) { aberto.remove(); abertos.delete(item.id); return; }
+  abertos.add(item.id);
+  const campos = el("div", null, "campos");
+  campos.append(...item.campos.map((c) => {
+    const k = estado.cfg.parametros[c.split(".")[0]] ? `param:${c}` : c;
+    return blocoDe(k, nomeDe(k));
+  }).filter(Boolean));
+  linha.append(campos);
+}
+
+const GRUPOS = [["Renda", "renda"], ["Despesas", "despesa"], ["Dívidas", "divida"], ["Imprevistos", "imprevisto"]];
+function desenharItens() {
+  const nos = [];
+  for (const [grupo, tipo] of GRUPOS) {
+    nos.push(el("h3", grupo));
+    for (const b of estado.cfg.blocos.filter((x) => x.tipo === tipo)) {
+      const sub = `${L.reais(b.moda)}${tipo === "divida" ? ` em ${b.duracao}x` : tipo === "imprevisto" ? ` · ${Math.round(b.prob * 100)}% ao mês` : " por mês"} · desde ${mesNome(b.inicio)}`;
+      nos.push(linhaItem(b.nome, sub, b.ativo, (v) => ligar(b.id, v), () => editar(b), "seu"));
+    }
+    for (const item of base.rotulos.itens.filter((i) => i.grupo === grupo)) {
+      const linha = linhaItem(item.nome, resumoCurto(estado.cfg.parametros[item.campos[0].split(".")[0]] ? `param:${item.campos[0]}` : item.campos[0]),
+        !estado.cfg.desligados.includes(item.id), (v) => ligar(item.id, v), (l) => alternarCampos(l, item));
+      if (abertos.has(item.id)) alternarCampos(linha, item);
+      nos.push(linha);
+    }
   }
-  const meses = el("select");
-  meses.id = "horizonte";
-  for (const [v, n] of [[3, "3 meses (aperto imediato)"], [6, "6 meses"], [12, "1 ano"], [36, "3 anos"], [60, "5 anos"]]) {
-    meses.append(new Option(n, v));
-  }
-  const rotulo = el("label", "Olhar até quando?");
-  rotulo.append(meses);
-  alvo.append(rotulo);
-  if (cfg.duvidas.escopo) {
-    const escopo = el("select");
-    escopo.append(new Option("Caixa conjunto (com parceiro ou parceira)", "conjunto"), new Option("Só o meu", "individual"));
-    escopo.value = comAjustes("escopo");
-    escopo.addEventListener("change", () => ajustar("escopo", escopo.value));
-    const r = el("label", "De quem é o orçamento?");
-    r.append(escopo);
-    alvo.append(r);
-  }
+  $("itens").replaceChildren(...nos);
 }
 
-function mostrarAjustes() {
-  $("ajustes").replaceChildren(...ajustes.map((a) => el("li", `${a.chave} = ${JSON.stringify(a.valor)}`)));
+// ---------- editor de item ----------
+let editando = null;
+const campo = (n) => $("form-item").elements[n];
+
+function ajustarEditor() {
+  const tipo = campo("tipo").value;
+  for (const e of $("form-item").querySelectorAll("[data-de]")) e.hidden = !e.dataset.de.split(" ").includes(tipo);
+  $("legenda-valor").textContent = { renda: "Valor líquido por mês (R$)", despesa: "Valor por mês (R$)", divida: "Saldo devedor hoje (R$)", imprevisto: "Quanto custa cada vez (R$)" }[tipo];
+  $("rotulo-prob").textContent = tipo === "imprevisto" ? "Chance em cada mês (%)" : "Chance de acontecer (%)";
+  $("rotulo-duracao").textContent = tipo === "divida" ? "Número de parcelas" : "Dura (meses, 0 = sem fim)";
+  $("nota-item").textContent = tipo === "divida"
+    ? "A parcela entra como conta obrigatória. O saldo não soma na dívida máxima; o crédito tomado para pagar a parcela soma." : "";
 }
 
-function carregarDados(novo, origem) {
-  const obj = JSON.parse(novo);
-  if (!obj?.parametros?.mixes || !obj.duvidas) throw new Error("O arquivo não tem o formato esperado.");
-  texto = novo;
-  cfg = obj;
-  guardar("parametros", novo);
-  guardar("origem", origem);
-  $("estado-dados").textContent = `Carregado: ${origem}.`;
-  $("rodar").disabled = false;
-  montarControles();
-  mostrarAjustes();
+function editar(b) {
+  editando = b?.id || null;
+  const v = b || { tipo: "renda", nome: "", min: "", moda: "", max: "", prob: 1, inicio: 1, duracao: 0, rampa: 0, horas: 0, juros: 0, meta: false, ativo: true };
+  campo("inicio").replaceChildren(...Array.from({ length: Math.max(60, v.inicio) }, (_, i) => new Option(mesNome(i + 1), i + 1)));
+  for (const n of ["tipo", "nome", "min", "moda", "max", "inicio", "duracao", "rampa", "horas"]) campo(n).value = v[n];
+  campo("prob").value = +(v.prob * 100).toFixed(4);
+  campo("juros").value = +(v.juros * 100).toFixed(4);
+  campo("meta").checked = v.meta;
+  campo("ativo").checked = v.ativo;
+  $("t-editor").textContent = b ? "Editar item" : "Novo item";
+  $("duplicar").hidden = $("excluir").hidden = !b;
+  $("erro-item").textContent = "";
+  ajustarEditor();
+  $("editor").showModal();
 }
 
-async function abrir(obter, origem) {
-  $("erro").textContent = "";
+function tentarNoEditor(ops) {
   try {
-    const novo = await obter();
-    ajustes = [];
-    guardar("ajustes", ajustes);
-    carregarDados(novo, origem);
+    operar(ops);
+    $("editor").close();
+    desenharItens();
   } catch (e) {
-    $("estado-dados").textContent = `Não consegui abrir: ${e.message}`;
+    $("erro-item").textContent = e.message;
   }
+}
+
+function salvarItem(evento) {
+  evento.preventDefault();
+  const n = (k) => (campo(k).value.trim() === "" ? NaN : Number(campo(k).value));
+  const tipo = campo("tipo").value;
+  const item = {
+    tipo, nome: campo("nome").value.trim(), min: n("min"), moda: n("moda"), max: n("max"),
+    prob: n("prob") / 100, inicio: n("inicio"), duracao: n("duracao"),
+    rampa: ["renda", "despesa"].includes(tipo) ? n("rampa") : 0,
+    horas: tipo === "imprevisto" ? 0 : n("horas"),
+    juros: tipo === "divida" ? n("juros") / 100 : 0,
+    meta: tipo === "renda" && campo("meta").checked, ativo: campo("ativo").checked,
+  };
+  // só o valor provável preenchido: sem faixa
+  if (!Number.isNaN(item.moda)) {
+    if (Number.isNaN(item.min)) item.min = item.moda;
+    if (Number.isNaN(item.max)) item.max = item.moda;
+  }
+  tentarNoEditor([editando ? { op: "editar", id: editando, campos: item } : { op: "adicionar", item }]);
+}
+
+// ---------- premissas ----------
+function desenharPremissas() {
+  const busca = $("busca").value.trim().toLowerCase();
+  const grupos = base.rotulos.grupos.map((g) => {
+    const campos = g.campos.filter(([k, n]) => !busca || `${k} ${n}`.toLowerCase().includes(busca));
+    if (!campos.length) return null;
+    const d = el("details");
+    d.append(el("summary", `${g.nome} (${campos.length})`));
+    const preencher = () => {
+      if (d.childElementCount === 1) d.append(...campos.map(([k, n]) => blocoDe(k, n)).filter(Boolean));
+    };
+    d.addEventListener("toggle", preencher);
+    if (busca) { d.open = true; preencher(); }
+    return d;
+  }).filter(Boolean);
+  $("premissas").replaceChildren(...grupos);
 }
 
 // ---------- simulação ----------
-const linhasExtras = () => $("extras").value.split("\n").map((s) => s.trim()).filter(Boolean);
+function pedir(dados, aoProgresso) {
+  trabalhador ||= new Worker("worker.js", { type: "module" });
+  const id = ++seq;
+  const w = trabalhador;
+  return new Promise((ok, falha) => {
+    const fim = (acao, v) => {
+      w.removeEventListener("message", ouvir);
+      w.removeEventListener("error", quebrou);
+      ocupado = null;
+      acao(v);
+    };
+    const ouvir = ({ data }) => {
+      if (data.id !== undefined && data.id !== id) return;
+      if (data.tipo === "fim") fim(ok, data.dados);
+      else if (data.tipo === "erro") fim(falha, new Error(data.texto));
+      else aoProgresso(data);
+    };
+    const quebrou = () => { trabalhador = null; fim(falha, new Error("Não consegui carregar o motor. Verifique a internet.")); };
+    ocupado = () => fim(falha, new Error("Simulação cancelada."));
+    w.addEventListener("message", ouvir);
+    w.addEventListener("error", quebrou);
+    w.postMessage({ id, ...dados });
+  });
+}
 
 function rodando(sim) {
   $("rodar").disabled = sim;
   $("cancelar").hidden = !sim;
-  $("andamento").hidden = !sim;
 }
 
 async function rodar() {
+  if (ocupado) return;
   $("erro").textContent = "";
   rodando(true);
-  $("barra").removeAttribute("value");
-  const opcoes = {
-    horizonte: Number($("horizonte").value),
-    semente: Number($("semente").value) || 0,
-    n: Number($("n").value) || null,
-    rapido: $("rapido").checked,
-  };
-  const sets = [...L.paraSets(ajustes), ...linhasExtras()];
+  const opcoes = { ...estado.execucao };
   const inicio = performance.now();
   let fase = "Preparando";
+  $("fase").textContent = fase;
   try {
-    const r = await pedir("executar", { sets, opcoes }, (m) => {
+    const r = await pedir({ acao: "executar", cfg: JSON.stringify(estado.cfg), sets: [], opcoes }, (m) => {
       if (m.tipo === "fase") fase = m.texto;
       const s = Math.round((performance.now() - inicio) / 1000);
       $("fase").textContent = m.tipo === "sim" ? `${fase} · simulação ${m.texto} · ${s} s` : fase;
     });
-    const segundos = Math.round((performance.now() - inicio) / 1000);
-    ultimo = resumir(r, opcoes, sets, segundos);
-    historico = [...historico, ultimo].slice(-12);
-    guardar("ultimo", ultimo);
-    guardar("historico", historico);
-    mostrarResultado();
-    $("saida").scrollIntoView();
+    const rec = r.recomendada;
+    const ultimo = {
+      opcoes, segundos: Math.round((performance.now() - inicio) / 1000),
+      p_meta: rec.resumo.p_meta, p_ruina: rec.resumo.p_ruina, nenhuma: rec.nenhuma_respeita_limiar,
+      acoes: L.acoes(rec.campos, r.mixes),
+      cauteloso: { p_meta: r.recomendada_5pct.resumo.p_meta, p_ruina: r.recomendada_5pct.resumo.p_ruina, acoes: L.acoes(r.recomendada_5pct.campos, r.mixes) },
+      incertezas: r.tornado.slice(0, 5), n: r.convergencia.n_estrela, convergiu: r.convergencia.convergiu,
+      versaoCfg: await versaoDe(estado.cfg),
+    };
+    estado = { ...estado, ultimo, historico: [...estado.historico, ultimo].slice(-8) };
+    gravar();
+    $("fase").textContent = "";
+    await desenharResultado();
   } catch (e) {
+    $("fase").textContent = "";
     $("erro").textContent = e.message;
   }
   rodando(false);
 }
 
-function resumir(r, opcoes, sets, segundos) {
-  const rec = r.recomendada;
-  return {
-    opcoes, sets, segundos,
-    politica: rec.politica,
-    p_meta: rec.resumo.p_meta,
-    p_ruina: rec.resumo.p_ruina,
-    nenhuma: rec.nenhuma_respeita_limiar,
-    limiar: rec.limiar,
-    acoes: L.acoes(rec.campos, r.mixes),
-    cauteloso: { politica: r.recomendada_5pct.politica, p_meta: r.recomendada_5pct.resumo.p_meta, p_ruina: r.recomendada_5pct.resumo.p_ruina, acoes: L.acoes(r.recomendada_5pct.campos, r.mixes) },
-    n_estrela: r.convergencia.n_estrela,
-    convergiu: r.convergencia.convergiu,
-    incertezas: r.tornado.slice(0, 5),
-    credito: r.credito_dia25,
-    marketing: r.marketing,
+async function desenharResultado() {
+  const u = estado.ultimo;
+  const numero = (titulo, p) => {
+    const bloco = el("p", titulo);
+    bloco.append(el("strong", p ? `${(p.valor * 100).toFixed(0)}%` : "–"), el("small", p ? L.chance(p.valor) : "ainda não simulado"));
+    return bloco;
   };
-}
-
-function mostrarResultado() {
-  if (!ultimo) return;
-  $("saida").hidden = false;
-  for (const [campo, chaveP] of [["meta", "p_meta"], ["ruina", "p_ruina"]]) {
-    const v = ultimo[chaveP];
-    $(`p-${campo}`).textContent = L.chance(v.valor);
-    $(`ic-${campo}`).textContent = v.lo != null ? `entre ${(v.lo * 100).toFixed(1)}% e ${(v.hi * 100).toFixed(1)}%` : `${(v.valor * 100).toFixed(1)}%`;
+  $("placar").replaceChildren(numero("Chance de bater a meta", u?.p_meta), numero("Risco de ruína", u?.p_ruina));
+  $("detalhe").replaceChildren();
+  if (!u) return;
+  if (u.versaoCfg !== (await versaoDe(estado.cfg))) {
+    $("detalhe").append(el("p", "Você mudou algo desde este cálculo. Simule de novo.", "erro"));
   }
-  $("aviso").hidden = !ultimo.nenhuma;
-  $("aviso").textContent = "Atenção: nenhum plano fica dentro do risco que você aceita. Este é o de menor risco.";
-  $("acoes").replaceChildren(...ultimo.acoes.map((a) => el("li", a)));
-  $("detalhes").textContent = `Calculado em ${ultimo.segundos} s, ${ultimo.n_estrela} futuros no plano final${ultimo.convergiu ? "" : " (ainda sem estabilizar)"}, semente ${ultimo.opcoes.semente}.`;
-  $("comparacao").replaceChildren(...historico.map((h, i) => {
-    const tr = el("tr");
-    const nome = `${i + 1}. ${h.opcoes.horizonte} meses${h.opcoes.rapido ? ", rápido" : ""}${h.sets.length ? "; " + h.sets.join("; ") : ""}`;
-    tr.append(el("td", nome), el("td", L.chance(h.p_meta.valor)), el("td", L.chance(h.p_ruina.valor)), el("td", h.acoes.join(" ")));
-    return tr;
-  }));
+  if (u.nenhuma) $("detalhe").append(el("p", "Nenhum plano fica dentro do risco que você aceita. Este é o de menor risco.", "erro"));
+  const lista = el("ul");
+  lista.append(...u.acoes.map((a) => el("li", a)));
+  $("detalhe").append(el("h3", "O que fazer"), lista,
+    el("p", `${u.opcoes.horizonte} meses, ${u.n} futuros, semente ${u.opcoes.semente}, ${u.segundos} s.`, "nota"));
+  const anterior = estado.historico.at(-2);
+  if (anterior) {
+    $("detalhe").append(el("p", `Antes: meta ${(anterior.p_meta.valor * 100).toFixed(0)}%, ruína ${(anterior.p_ruina.valor * 100).toFixed(0)}% (${anterior.opcoes.horizonte} meses).`, "nota"));
+  }
 }
 
-// ---------- assistente ----------
-let conhecimento = null;
-let codigo = null;
+// ---------- conversa ----------
+const textos = {};
+const arquivo = async (n) => (textos[n] ||= await (await fetch(n)).text());
 
 async function contexto() {
-  conhecimento ||= await (await fetch("conhecimento.md")).text();
-  if ($("com-codigo").checked) codigo ||= await (await fetch("codigo.txt")).text();
-  const dados = cfg && {
-    parametros: Object.fromEntries(Object.entries(cfg.parametros).map(([k, v]) => [k, { dist: v.dist, valores: v.valores, unidade: v.unidade }])),
-    duvidas: cfg.duvidas,
-  };
   return [
-    conhecimento,
-    $("com-codigo").checked ? `\n# Código-fonte do modelo\n${codigo}` : "",
-    `\n# Parâmetros carregados pelo usuário\n${dados ? JSON.stringify(dados) : "nenhum"}`,
-    `\n# Ajustes ativos sobre o arquivo\n${JSON.stringify(ajustes)}`,
-    `\n# Último resultado\n${ultimo ? JSON.stringify(ultimo) : "nenhum"}`,
+    await arquivo("conhecimento.md"),
+    $("com-codigo").checked ? `\n# Código-fonte do modelo\n${await arquivo("codigo.txt")}` : "",
+    ...Object.entries(base.docs).map(([n, t]) => `\n# Documento do usuário: ${n}\n${t}`),
+    `\n# Nomes em português\n${JSON.stringify(Object.fromEntries(nomes))}`,
+    `\n# Estado atual\n${L.listar(estado.cfg, estado.execucao)}`,
+    `\n# Último resultado\n${estado.ultimo ? JSON.stringify(estado.ultimo) : "nenhum"}`,
   ].join("\n");
 }
 
 function falar(quem, conteudo) {
-  const d = el("div", conteudo, `fala ${quem}`);
-  $("conversa").append(d);
+  const d = el("div", conteudo, quem);
+  $("falas").append(d);
+  d.scrollIntoView({ block: "nearest" });
   return d;
 }
 
-async function mostrarProposta(r) {
-  const caixa = falar("modelo proposta", null);
-  caixa.append(el("strong", "Mudanças propostas"));
-  if (r.motivo) caixa.append(el("p", r.motivo));
-  if (!cfg) {
-    caixa.append(el("p", "Carregue seus dados antes de aplicar."));
-    return;
-  }
-  const lista = el("ul");
-  for (const m of r.mudancas) {
-    const antes = comAjustes(m.chave);
-    lista.append(el("li", `${m.chave}: de ${antes === undefined ? "(desconhecido)" : JSON.stringify(antes)} para ${JSON.stringify(m.valor)}`));
-  }
-  const estado = el("p", "Conferindo com o validador…", "nota");
-  const botao = el("button", "Aplicar");
-  botao.type = "button";
-  botao.disabled = true;
-  caixa.append(lista, botao, estado);
-  const novos = L.fundirAjustes(ajustes, r.mudancas);
-  const base = texto;
+function mostrarProposta(ops) {
+  const caixa = falar("proposta", null);
+  let previa;
   try {
-    const v = await pedir("validar", { sets: L.paraSets(novos) });
-    if (!v.ok) {
-      estado.textContent = `Proposta recusada: ${v.erro}`;
-      return;
-    }
+    previa = L.aplicarOps(estado.cfg, estado.execucao, ops);
   } catch (e) {
-    estado.textContent = e.message;
+    caixa.append(el("strong", "Proposta recusada"), el("p", `${e.message} Nada mudou.`));
     return;
   }
-  estado.textContent = "Proposta válida. Nada muda até você clicar.";
-  botao.disabled = false;
+  const lista = el("dl");
+  for (const l of previa.linhas) {
+    const rotulo = l.embutido ? nomeDe(l.embutido) : l.chave && l.antes !== "(não existia)" ? nomeDe(l.chave) : l.rotulo;
+    lista.append(el("dt", rotulo), el("dd", l.antes, "antes"), el("dd", l.depois, "depois"));
+  }
+  if (previa.simular) lista.append(el("dt", "Rodar a simulação"));
+  const botao = el("button", !previa.linhas.length ? "Simular" : previa.simular ? "Aplicar e simular" : "Aplicar");
+  botao.type = "button";
+  const situacao = el("p", "Nada muda até você tocar no botão.", "nota");
   botao.addEventListener("click", () => {
-    if (base !== texto) {
-      estado.textContent = "O arquivo mudou; peça a proposta de novo.";
-      return;
-    }
-    for (const m of r.mudancas) ajustar(m.chave, m.valor);
-    montarControles();
     botao.disabled = true;
-    estado.textContent = "Aplicado. Seu arquivo original não foi alterado. Simule de novo para ver o efeito.";
+    try {
+      const r = operar(ops);
+      desenhar();
+      situacao.textContent = r.linhas.length ? "Aplicado." : "Simulando.";
+      if (r.simular) { mostrarAba("painel"); rodar(); }
+    } catch (e) {
+      situacao.textContent = `Não apliquei: ${e.message}`;
+    }
   });
+  caixa.append(el("strong", "Mudanças propostas"), lista, botao, situacao);
+  caixa.scrollIntoView({ block: "nearest" });
+}
+
+async function chamarModelo(mensagens) {
+  const resp = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${estado.chave}`, "Content-Type": "application/json" },
+    body: JSON.stringify(L.montarRequisicao($("modelo").value.trim() || L.MODELO_PADRAO, mensagens, $("max-tokens").value)),
+  });
+  const json = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(json.error?.message || `erro ${resp.status}`);
+  return L.lerResposta(json);
 }
 
 async function perguntar(evento) {
   evento.preventDefault();
-  const chave = ler("chave") || $("chave").value.trim();
   const pergunta = $("pergunta").value.trim();
-  if (!chave) {
-    $("config").open = true;
-    $("estado-chave").textContent = "Informe sua chave do OpenRouter.";
+  if (!estado.chave) {
+    mostrarAba("conta");
+    $("estado-chave").textContent = "Informe sua chave do OpenRouter para conversar.";
     return;
   }
-  if (!pergunta || ocupado) {
-    if (ocupado) $("uso").textContent = "Espere a simulação terminar.";
-    return;
-  }
+  if (!pergunta) return;
   $("enviar").disabled = true;
+  $("uso").textContent = "Pensando…";
   falar("eu", pergunta);
+  let custo = 0;
   try {
     const mensagens = [{ role: "system", content: await contexto() }, ...conversa.slice(-8), { role: "user", content: pergunta }];
-    const resp = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${chave}`, "Content-Type": "application/json" },
-      body: JSON.stringify(L.montarRequisicao($("modelo").value.trim() || L.MODELO_PADRAO, mensagens, $("max-tokens").value)),
-    });
-    const json = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new Error(json.error?.message || `erro ${resp.status}`);
-    const r = L.lerResposta(json);
-    if (r.texto) falar("modelo", r.texto);
-    conversa.push({ role: "user", content: pergunta }, { role: "assistant", content: r.texto || `Propus: ${JSON.stringify(r.mudancas)}` });
-    if (r.uso) {
-      gasto = { entrada: gasto.entrada + (r.uso.prompt_tokens || 0), saida: gasto.saida + (r.uso.completion_tokens || 0), custo: gasto.custo + (r.uso.cost || 0) };
-      $("uso").textContent = `Última: ${r.uso.prompt_tokens} + ${r.uso.completion_tokens} tokens, US$ ${(r.uso.cost || 0).toFixed(4)}. Nesta visita: ${gasto.entrada} + ${gasto.saida} tokens, US$ ${gasto.custo.toFixed(4)}.`;
+    let r;
+    for (let volta = 0; volta < 3; volta++) {
+      r = await chamarModelo(mensagens);
+      custo += r.uso?.cost || 0;
+      if (!r.listar || r.ops.length) break;
+      mensagens.push(r.mensagem, ...r.mensagem.tool_calls.map((c) => ({
+        role: "tool", tool_call_id: c.id, content: L.listar(estado.cfg, estado.execucao),
+      })));
     }
+    if (r.texto) falar("modelo", r.texto);
+    conversa.push({ role: "user", content: pergunta }, { role: "assistant", content: r.texto || `Propus: ${JSON.stringify(r.ops)}` });
+    if (r.ops.length) mostrarProposta(r.ops);
     $("pergunta").value = "";
-    if (r.mudancas.length) await mostrarProposta(r);
+    $("uso").textContent = custo ? `Custo desta resposta: US$ ${custo.toFixed(4)}.` : "";
   } catch (e) {
+    $("uso").textContent = "";
     falar("modelo", `Falha: ${e.message}`);
   }
   $("enviar").disabled = false;
 }
 
-// ---------- ligações ----------
-$("arquivo").addEventListener("change", (e) => {
-  const f = e.target.files[0];
-  if (f) abrir(() => f.text(), f.name);
-  e.target.value = "";
-});
-$("exemplo").addEventListener("click", () => abrir(async () => (await fetch("parametros.exemplo.json")).text(), "exemplo fictício"));
+// ---------- geral ----------
+function desenhar() {
+  desenharNumeros();
+  desenharItens();
+  desenharPremissas();
+  $("horizonte").value = estado.execucao.horizonte;
+  $("rapido").checked = estado.execucao.rapido;
+  desenharResultado();
+}
+
+function mostrarAba(nome) {
+  for (const b of document.querySelectorAll("nav button")) {
+    if (b.dataset.aba === nome) b.setAttribute("aria-current", "page");
+    else b.removeAttribute("aria-current");
+    $(`aba-${b.dataset.aba}`).hidden = b.dataset.aba !== nome;
+  }
+  if (nome === "premissas") desenharPremissas();
+  if (nome === "painel") desenhar();
+  window.scrollTo(0, 0);
+}
+
+const estadoChave = () => ($("estado-chave").textContent = estado.chave ? "Há uma chave guardada (cifrada)." : "Nenhuma chave guardada.");
+
+function exportar() {
+  if (!confirm("O arquivo exportado fica em texto aberto, sem senha, com seus dados. Guarde em lugar seguro. Exportar?")) return;
+  const url = URL.createObjectURL(new Blob([JSON.stringify({ cfg: estado.cfg, execucao: estado.execucao }, null, 1)], { type: "application/json" }));
+  const a = el("a");
+  a.href = url;
+  a.download = "meu-plano.json";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+$("abrir").addEventListener("submit", abrirPorSenha);
+document.querySelector("nav").addEventListener("click", (e) => e.target.dataset.aba && mostrarAba(e.target.dataset.aba));
 $("rodar").addEventListener("click", rodar);
 $("cancelar").addEventListener("click", () => {
   trabalhador?.terminate();
   trabalhador = null;
   ocupado?.();
-  ocupado = null;
 });
-$("limpar-ajustes").addEventListener("click", () => {
-  ajustes = [];
-  guardar("ajustes", ajustes);
-  mostrarAjustes();
-  if (cfg) montarControles();
-});
+$("horizonte").addEventListener("change", () => operar([{ op: "execucao", campos: { horizonte: Number($("horizonte").value) } }]));
+$("rapido").addEventListener("change", () => operar([{ op: "execucao", campos: { rapido: $("rapido").checked } }]));
+$("novo").addEventListener("click", () => editar(null));
+$("form-item").addEventListener("submit", salvarItem);
+campo("tipo").addEventListener("change", ajustarEditor);
+$("fechar").addEventListener("click", () => $("editor").close());
+$("duplicar").addEventListener("click", () => tentarNoEditor([{ op: "duplicar", id: editando }]));
+$("excluir").addEventListener("click", () => confirm("Excluir este item?") && tentarNoEditor([{ op: "remover", id: editando }]));
+$("busca").addEventListener("input", desenharPremissas);
 $("perguntar").addEventListener("submit", perguntar);
-$("modelo").value = ler("modelo") || L.MODELO_PADRAO;
-$("modelo").addEventListener("change", () => guardar("modelo", $("modelo").value));
-const estadoChave = () => ($("estado-chave").textContent = ler("chave") ? "Há uma chave guardada neste aparelho." : "Nenhuma chave guardada.");
+$("modelo").addEventListener("change", () => { estado = { ...estado, modelo: $("modelo").value }; gravar(); });
 $("salvar-chave").addEventListener("click", () => {
-  if ($("chave").value.trim()) guardar("chave", $("chave").value.trim());
+  const chave = $("chave").value.trim();
+  if (chave) { estado = { ...estado, chave }; gravar(); }
   $("chave").value = "";
   estadoChave();
 });
-$("remover-chave").addEventListener("click", () => {
-  localStorage.removeItem(P + "chave");
-  $("chave").value = "";
-  estadoChave();
+$("remover-chave").addEventListener("click", () => { estado = { ...estado, chave: "" }; gravar(); estadoChave(); });
+$("exportar").addEventListener("click", exportar);
+$("reverter").addEventListener("click", async () => {
+  if (!confirm("Descartar todas as suas mudanças e voltar à base publicada?")) return;
+  estado = await estadoNovo(estado);
+  gravar();
+  avisar("");
+  mostrarAba("painel");
 });
-$("apagar").addEventListener("click", () => {
-  if (!confirm("Apagar deste aparelho os dados, a chave, os ajustes e os resultados? Isso não pode ser desfeito.")) return;
-  Object.keys(localStorage).filter((k) => k.startsWith(P)).forEach((k) => localStorage.removeItem(k));
-  trabalhador?.terminate();
+$("travar").addEventListener("click", async () => { await gravacao; await esquecer(); location.reload(); });
+$("apagar").addEventListener("click", async () => {
+  if (!confirm("Apagar deste aparelho suas mudanças, a chave da IA e o acesso lembrado? Isso não pode ser desfeito.")) return;
+  await gravacao;
+  // inclui o que a versão anterior guardava em texto aberto
+  Object.keys(localStorage).filter((k) => /^sim(2|web)\./.test(k)).forEach((k) => localStorage.removeItem(k));
+  await esquecer();
   location.reload();
 });
 $("tema").addEventListener("click", () => {
   const escuro = (document.documentElement.dataset.tema || (matchMedia("(prefers-color-scheme: dark)").matches ? "escuro" : "claro")) === "escuro";
   document.documentElement.dataset.tema = escuro ? "claro" : "escuro";
-  guardar("tema", document.documentElement.dataset.tema);
+  localStorage.setItem("simweb.tema", document.documentElement.dataset.tema);
 });
-estadoChave();
-if (texto) {
-  try { carregarDados(texto, ler("origem") || "arquivo guardado"); } catch { localStorage.removeItem(P + "parametros"); }
-}
-mostrarResultado();
+tentarLembrado();

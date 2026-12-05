@@ -7,6 +7,7 @@ from calendar import monthrange
 from dataclasses import dataclass
 from datetime import date, timedelta
 import numpy as np
+from simrenda import blocos
 from simrenda.calendario import ajustar_vencimento, dia_de_pagamento
 from simrenda.fase_mensal import Grade, dias_de_fatura, fator_aluguel, indice_mensal, passo_do_mes
 from simrenda.parametros import duvida, estrutura
@@ -138,10 +139,16 @@ def _outro(c):
     ajuda = estrutura(c.cfg, 'outro_ajuda')
     if duvida(c.cfg, 'outro_ajuda_devolve_meses'):
         raise NotImplementedError('devolução da ajuda não modelada (D7)')
+    fora = blocos.desligados(c.cfg)
+    if 'outro_ajuda' in fora:
+        ajuda = {**ajuda, 'valor': 0}
     c.lancar('renda_outras', date.fromisoformat(ajuda['data']), ajuda['valor'])
     if duvida(c.cfg, 'escopo') == 'individual':
         return
-    _outro_renda(c, ajuda['valor'])
+    if 'outro_renda' not in fora:
+        _outro_renda(c, ajuda['valor'])
+    if 'outro_custo' in fora:
+        return
     dia = c.cfg['parametros']['outro_custo_mes']['valores']['dia']
     for m in c.meses:
         if m >= c.par['outro_custo_mes_inicial'][0]:
@@ -170,12 +177,18 @@ def _fixas(c):
     aluguel = estrutura(c.cfg, 'aluguel')['valor']
     contas = estrutura(c.cfg, 'contas')
     reajuste = fator_aluguel(c.cfg, c.passos, c.macro)
+    fora = blocos.desligados(c.cfg)
     for m in c.meses:
         if m < _primeiro_mes_fixas(c):
             continue
-        c.pagar_em('essenciais', c.data(m, venc['aluguel']), aluguel * reajuste[m - 1])
-        c.pagar_em('essenciais', c.data(m, venc['familiar']), _parcela_familiar(c, m))
-        c.pagar_em('essenciais', c.data(m, venc['contas']), sum(contas['itens'].values()) * c.precos[m - 1])
+        if 'aluguel' not in fora:
+            c.pagar_em('essenciais', c.data(m, venc['aluguel']), aluguel * reajuste[m - 1])
+        if 'parcela_familiar' not in fora:
+            c.pagar_em('essenciais', c.data(m, venc['familiar']), _parcela_familiar(c, m))
+        if 'contas' not in fora:
+            c.pagar_em('essenciais', c.data(m, venc['contas']), sum(contas['itens'].values()) * c.precos[m - 1])
+        if 'gasolina' in fora:
+            continue
         gasolina = contas['gasolina_diluida'] * c.precos[m - 1]
         if venc['gasolina'] == 'diluida':
             _gasolina(c, m, gasolina)
@@ -195,7 +208,8 @@ def _cartao(c, corte, rng):
                 z = rng.standard_normal(c.n)
                 valor = valor * ruido['mediana'] * np.exp(ruido['desvio_mensal'] * z)
         valor = valor * c.precos[m - 1] + _variacao_usd(c, m)
-        c.pagar_em('cartao', c.data(m, dia), np.maximum(valor, 0))
+        if 'cartao' not in blocos.desligados(c.cfg):
+            c.pagar_em('cartao', c.data(m, dia), np.maximum(valor, 0))
 
 def _variacao_usd(c, m):
     if m <= estrutura(c.cfg, 'fase_mensal')['mes_base_precos']:
@@ -203,6 +217,11 @@ def _variacao_usd(c, m):
     cambio = c.macro.cambio
     delta = cambio[:, passo_do_mes(c.passos, m)] - cambio[:, 0]
     return c.par['assinaturas_usd'] * delta * (1 + c.par['iof_cambio'])
+
+def construtor(cfg, par, passos, agenda):
+    c = _Construtor(cfg, par, passos, None, {})
+    c.agenda = agenda
+    return c
 
 def datas_de_fatura(cfg, passos):
     vazio = {'caixa_inicial': np.zeros(1)}
@@ -214,7 +233,7 @@ def datas_de_fatura(cfg, passos):
 
 def montar(cfg, par, passos, macro, corte, rng, opcoes):
     c = _Construtor(cfg, par, passos, macro, opcoes)
-    if not opcoes.get('sem_renda_plantao'):
+    if not (opcoes.get('sem_renda_plantao') or 'plantao_base' in blocos.desligados(cfg)):
         _renda_plantao(c)
     if not opcoes.get('sem_outro'):
         _outro(c)
@@ -1630,7 +1649,7 @@ def receitas_do_dia(estado: EstadoFontes, dia: int) -> dict:
 from types import SimpleNamespace
 import numpy as np
 from simrenda import agenda as agenda_mod
-from simrenda import credito, fontes
+from simrenda import blocos, credito, fontes
 from simrenda.pagamentos import Saude, indice_de_vencimento, lancar_tributo, somar_meses
 from simrenda.metricas_motor import fontes_da_meta
 from simrenda.parametros import duvida, estrutura, valor_fixo
@@ -1643,7 +1662,9 @@ class Integracao:
 
     def __init__(self, ctx, horizonte, deterministico):
         cfg, n = (ctx.cfg, len(ctx.razao.caixa))
-        self.fracoes = validar(ctx.politica, cfg, horizonte)
+        self.fora = blocos.desligados(cfg)
+        self.fracoes = {k: v for k, v in validar(ctx.politica, cfg, horizonte).items() if k not in self.fora}
+        self.blocos_meta = ctx.blocos.meta
         self.n = n
         self.grade = ctx.grade
         self.datas = self.grade.datas
@@ -1660,15 +1681,16 @@ class Integracao:
         self.fontes_meta = fontes_da_meta(cfg)
         self.passo = valor_fixo(cfg, 'passo_demanda_dias')
         self.semanas_extra = estrutura(cfg, 'plantao_extra_semanas_do_mes')['semanas']
-        self.horas_base = ctx.par['plantao_base_horas_mes'] / fontes.SEMANAS_MES
+        base = 0 if 'plantao_base' in self.fora else 1
+        self.horas_base = base * ctx.par['plantao_base_horas_mes'] / fontes.SEMANAS_MES
         self.rbt12 = _MESES_ANO * ctx.par['rbt12_inicial_bruto_mes']
         self.outro_max = valor_fixo(cfg, 'outro_tele_horas_semana_max')
-        self.usa_outro = ctx.politica.outro_telemedicina and duvida(cfg, 'escopo') != 'individual'
+        self.usa_outro = ctx.politica.outro_telemedicina and duvida(cfg, 'escopo') != 'individual' and ('outro_tele' not in self.fora)
         janela = estrutura(cfg, 'marketing_janela_dias')
         self.janela_mkt = (janela['inicio'], janela['fim'])
         aceitam = estrutura(cfg, 'mixes')['aceitam_marketing']
         partes = {k: v for k, v in self.fracoes.items() if k in aceitam}
-        total = sum(partes.values())
+        total = sum(partes.values()) or 1
         self.partes_mkt = {k: v / total for k, v in partes.items()}
 
     def __call__(self, ctx, t):
@@ -1705,7 +1727,7 @@ class Integracao:
     def _anunciar(self, ctx, t):
         inicio, fim = self.janela_mkt
         total = ctx.politica.marketing_total
-        if not total or not inicio <= t <= fim:
+        if not total or not self.partes_mkt or (not inicio <= t <= fim):
             return
         diario = total / (fim - inicio + 1)
         pedido = {k: np.full(self.n, diario * p) for k, p in self.partes_mkt.items()}
@@ -1749,20 +1771,26 @@ class Integracao:
         ano, mes = somar_meses(self.datas[t], duvida(ctx.cfg, 'plantao_defasagem_meses'))
         dia = duvida(ctx.cfg, 'plantao_dia_pagamento')
         pagamento = indice_de_vencimento(ctx.cfg, self.grade.inicio, ano, mes, dia)
-        return fontes.plantao_extra(self.fontes, pedidos, pagamento, ctx.par, ctx.rng['extra'], capaz=self.saude.estado.fator_saude >= 1.0)
+        capaz = self.saude.estado.fator_saude >= 1.0
+        if 'extra' in self.fora:
+            capaz = np.zeros(self.n, bool)
+        return fontes.plantao_extra(self.fontes, pedidos, pagamento, ctx.par, ctx.rng['extra'], capaz=capaz)
 
     def _demanda(self, ctx, t, dia, semanas, extra):
         fator = self.saude.estado.fator_saude
-        livres = fontes.horas_livres(self.horas_base, extra, fator, ctx.par)
+        mes = int(ctx.passos.indice_mes[self.grade.passo[t]])
+        dos_itens = ctx.blocos.horas[mes - 1]
+        livres = fontes.horas_livres(self.horas_base, extra + dos_itens, fator, ctx.par)
         saida = fontes.passo_semana(self.fontes, dia, semanas, livres, self.fracoes, self.verba, ctx.par, ctx.rng, self._outro_horas(ctx, t))
         self.verba = {k: np.zeros(self.n) for k in fontes.FONTES}
         projeto = sum((v.horas_usadas for k, v in saida.items() if k not in ('outro_tele', 'extra')))
-        total = self.horas_base * fator + extra + projeto / semanas
+        total = self.horas_base * fator + extra + dos_itens + projeto / semanas
         self.saude.horas_semana = total
         self.horas_projeto += projeto
         self.horas_max = np.maximum(self.horas_max, total)
         for k, lanc in saida.items():
-            self.competencia[k][:, t] += lanc.receita_agendada
+            if k not in self.fora:
+                self.competencia[k][:, t] += lanc.receita_agendada
         for k in _ASSINATURAS:
             taxa = custo_gateway(saida[k].receita_agendada, ctx.par)
             self.custos[:, t] += taxa
@@ -1773,6 +1801,8 @@ class Integracao:
         recebidos['extra'] = self.saude.pagar('extra', t, recebidos['extra'])
         tributo_dia = np.zeros(self.n)
         for fonte, valor in recebidos.items():
+            if fonte in self.fora:
+                continue
             if not valor.any():
                 continue
             tributo = tributo_renda_extra(valor, self.rbt12, fontes.FONTE_ORIGEM[fonte], ctx.par)
@@ -2134,8 +2164,9 @@ def renda_extra(integ, par):
 
     def liquida(chaves, bruto):
         return _soma(bruto, chaves, janela) - _soma(integ.tributos, chaves, janela) - marketing
-    meta = liquida(integ.fontes_meta, integ.receitas)
-    return {'renda_extra_30d_dia90': meta, 'meta_atingida': meta >= par['meta_valor'], 'renda_extra_30d_dia90_ampla': liquida(FONTES, integ.receitas) - custos, 'renda_por_fonte': {k: integ.receitas[k][:, janela].sum(axis=1) for k in FONTES}, 'renda_extra_competencia_dia90': _soma(integ.competencia, integ.fontes_meta, janela) - marketing, 'saldo_90d': _soma(integ.receitas, FONTES, ate) - integ.marketing[:, ate].sum(axis=1), 'primeiro_real_por_fonte': integ.fontes.primeiro_real_dia, 'horas_max_semana': integ.horas_max, 'horas_projeto': integ.horas_projeto, 'marketing_gasto': integ.marketing.sum(axis=1), 'leads_pagos': sum(integ.fontes.leads_pagos.values())}
+    dos_itens = integ.blocos_meta[:, janela].sum(axis=1)
+    meta = liquida(integ.fontes_meta, integ.receitas) + dos_itens
+    return {'renda_extra_30d_dia90': meta, 'meta_atingida': meta >= par['meta_valor'], 'renda_extra_30d_dia90_ampla': liquida(FONTES, integ.receitas) - custos + dos_itens, 'renda_por_fonte': {k: integ.receitas[k][:, janela].sum(axis=1) for k in FONTES}, 'renda_extra_competencia_dia90': _soma(integ.competencia, integ.fontes_meta, janela) - marketing + dos_itens, 'saldo_90d': _soma(integ.receitas, FONTES, ate) - integ.marketing[:, ate].sum(axis=1), 'primeiro_real_por_fonte': integ.fontes.primeiro_real_dia, 'horas_max_semana': integ.horas_max, 'horas_projeto': integ.horas_projeto, 'marketing_gasto': integ.marketing.sum(axis=1), 'leads_pagos': sum(integ.fontes.leads_pagos.values())}
 
 def _mes_quitacao(divida, meses):
     pico = divida.argmax(axis=1)
@@ -2145,7 +2176,7 @@ def _mes_quitacao(divida, meses):
     return np.where(divida.max(axis=1) <= _CENTAVO, 0.0, mes)
 
 def _renda_do_mes(integ, quais):
-    return _soma(integ.receitas, integ.fontes_meta, quais) - _soma(integ.tributos, integ.fontes_meta, quais) - integ.marketing[:, quais].sum(axis=1)
+    return _soma(integ.receitas, integ.fontes_meta, quais) - _soma(integ.tributos, integ.fontes_meta, quais) - integ.marketing[:, quais].sum(axis=1) + integ.blocos_meta[:, quais].sum(axis=1)
 
 def longo_prazo(ctx, integ, caixa, divida, horizonte, series):
     meses = ctx.passos.indice_mes[ctx.grade.passo]
@@ -2165,6 +2196,7 @@ from dataclasses import dataclass
 from datetime import date
 import numpy as np
 from simrenda import agenda as agenda_mod
+from simrenda import blocos as blocos_mod
 from simrenda import macro as macro_mod
 from simrenda import razao as razao_mod
 from simrenda.fase_mensal import Grade, fator_aluguel, par_credito
@@ -2223,6 +2255,7 @@ class Contexto:
     faturas: np.ndarray
     grade: Grade
     fator_aluguel: np.ndarray
+    blocos: blocos_mod.Efeitos
 
 def _separar(cfg, sobrescrever):
     parametros, opcoes = ({}, {})
@@ -2246,11 +2279,13 @@ def _preparar(cfg, politica, n, semente, horizonte, deterministico, extra):
     par = sortear_parametros(cfg, n, rng['parametros'], deterministico)
     par = aplicar_duvidas_numericas(cfg, par)
     par.update({k: np.full(n, float(v)) for k, v in trocas.items()})
+    par = blocos_mod.zerar_choques(cfg, par)
     acaso = (lambda nome: None) if deterministico else rng.get
     macro = macro_mod.trajetorias(cfg, par, passos, acaso('macro'))
     agenda = agenda_mod.montar(cfg, par, passos, macro, politica.corte_cartao_mes, acaso('despesas'), opcoes)
+    efeitos = blocos_mod.aplicar(cfg, agenda_mod.construtor(cfg, par, passos, agenda), semente, deterministico)
     razao = razao_mod.Razao.novo(par['caixa_inicial'], duvida(cfg, 'ponte_modo'))
-    return Contexto(cfg, politica, par, passos, macro, agenda, razao, rng, agenda_mod.datas_de_fatura(cfg, passos), Grade(cfg, passos), fator_aluguel(cfg, passos, macro))
+    return Contexto(cfg, politica, par, passos, macro, agenda, razao, rng, agenda_mod.datas_de_fatura(cfg, passos), Grade(cfg, passos), fator_aluguel(cfg, passos, macro), efeitos)
 
 def _passo(ctx, t):
     dias_slot = ctx.grade.dia
@@ -2374,6 +2409,7 @@ def lancar_tributo(cfg, par, agenda, grade, t, tributo):
 import copy
 import json
 import numpy as np
+from simrenda import blocos
 from simrenda.distribuicoes import amostrar, correlacionar, moda
 _TAGS = {'FATO', 'A', 'M', 'B', 'EST', 'VER'}
 _CHAVES = {'fixo': ('valor',), 'tri': ('min', 'moda', 'max'), 'pert': ('min', 'moda', 'max'), 'ln_quantis': ('p10', 'p50', 'p90'), 'ln_trunc': ('min', 'moda', 'max'), 'normal_trunc': ('min', 'mediana', 'max', 'dp'), 'bern': ('p',), 'uniforme': ('min', 'max'), 'estrutura': ()}
@@ -2422,6 +2458,7 @@ def carregar(caminho):
     for chave, item in cfg['duvidas'].items():
         if 'valor' not in item:
             raise ValueError(f"dúvida '{chave}': falta valor")
+    blocos.validar(cfg)
     return cfg
 
 def _amostravel(spec):
@@ -2692,3 +2729,128 @@ def custo_gateway(receita, par):
 def liquido_plantao_base(bruto, rbt12, faixas=None):
     bruto = np.asarray(bruto, dtype=float)
     return bruto * (1.0 - aliquota_simples_anexo3(rbt12, faixas))
+
+## simrenda/blocos.py
+import math
+import re
+import zlib
+from dataclasses import dataclass
+import numpy as np
+TIPOS = ('renda', 'despesa', 'divida', 'imprevisto')
+CHOQUES = {'saude': ('burnout_prob_aa', 'afastamento_prob_aa'), 'pagador': ('atraso_pagador_prob_aa', 'perda_escala_prob_aa'), 'gasto_inesperado': ('despesa_inesperada_taxa_aa',), 'entrada_inesperada': ('entrada_inesperada_taxa_aa',)}
+DESPESAS = ('aluguel', 'parcela_familiar', 'contas', 'gasolina', 'cartao', 'outro_custo')
+RENDAS = ('plantao_base', 'outro_renda', 'outro_ajuda', 'tele', 'at', 'viab', 'dev', 'pericia', 'prod', 'prep', 'outro_tele', 'extra')
+DESLIGAVEIS = RENDAS + DESPESAS + tuple(CHOQUES)
+_FAIXAS = {'min': (0, 1000000000.0), 'moda': (0, 1000000000.0), 'max': (0, 1000000000.0), 'prob': (0, 1), 'inicio': (1, 600), 'duracao': (0, 600), 'rampa': (0, 120), 'horas': (0, 120), 'juros': (0, 1)}
+_INTEIROS = ('inicio', 'duracao', 'rampa')
+_CAMPOS = ('id', 'tipo', 'nome', 'ativo', 'meta', *_FAIXAS)
+_DIA = {'renda': 15, 'despesa': 10, 'divida': 10, 'imprevisto': 10}
+_COLUNA = {'renda': 'renda_outras', 'despesa': 'essenciais', 'divida': 'essenciais', 'imprevisto': 'cartao'}
+
+def _exigir(condicao, motivo):
+    if not condicao:
+        raise ValueError(motivo)
+
+def _validar_item(b):
+    _exigir(isinstance(b, dict) and set(b) == set(_CAMPOS), 'item: campos esperados ' + ', '.join(_CAMPOS))
+    _exigir(isinstance(b['id'], str) and re.fullmatch('[a-z0-9_-]{1,40}', b['id']), 'item: id inválido')
+    nome = b['nome']
+    _exigir(isinstance(nome, str) and 0 < len(nome.strip()) <= 60, 'item: nome deve ter de 1 a 60 letras')
+    _exigir(b['tipo'] in TIPOS, f"item '{nome}': tipo inválido")
+    for campo in ('ativo', 'meta'):
+        _exigir(isinstance(b[campo], bool), f"item '{nome}': {campo} inválido")
+    for campo, (menor, maior) in _FAIXAS.items():
+        v = b[campo]
+        _exigir(isinstance(v, (int, float)) and (not isinstance(v, bool)) and math.isfinite(v) and (menor <= v <= maior), f"item '{nome}': {campo} fora de {menor} a {maior}")
+        _exigir(campo not in _INTEIROS or v == int(v), f"item '{nome}': {campo} deve ser inteiro")
+    _exigir(b['min'] <= b['moda'] <= b['max'], f"item '{nome}': use mínimo ≤ provável ≤ máximo")
+    _exigir(b['tipo'] != 'divida' or b['duracao'] >= 1, f"item '{nome}': dívida precisa do número de parcelas")
+
+def validar(cfg):
+    itens = cfg.get('blocos', [])
+    _exigir(isinstance(itens, list) and len(itens) <= 100, 'itens: lista com até 100')
+    for b in itens:
+        _validar_item(b)
+    _exigir(len({b['id'] for b in itens}) == len(itens), 'itens: id repetido')
+    fora = cfg.get('desligados', [])
+    _exigir(isinstance(fora, list) and all((x in DESLIGAVEIS for x in fora)), f"desligados: aceitos {', '.join(DESLIGAVEIS)}")
+
+def desligados(cfg) -> frozenset:
+    return frozenset(cfg.get('desligados', ()))
+
+def zerar_choques(cfg, par) -> dict:
+    fora = desligados(cfg)
+    zeros = {chave: np.zeros_like(par[chave], dtype=float) for nome, chaves in CHOQUES.items() if nome in fora for chave in chaves}
+    return {**par, **zeros} if zeros else par
+
+@dataclass
+class Efeitos:
+    horas: np.ndarray
+    meta: np.ndarray
+
+def _triangular(u, b):
+    a, c, d = (float(b['min']), float(b['moda']), float(b['max']))
+    if d <= a:
+        return np.full(u.shape, a)
+    corte = (c - a) / (d - a)
+    return np.where(u < corte, a + np.sqrt(u * (d - a) * (c - a)), d - np.sqrt((1 - u) * (d - a) * (d - c)))
+
+def _parcela(saldo, juros, n):
+    return saldo * juros / (1 - (1 + juros) ** (-n)) if juros else saldo / n
+
+def _meses_ativos(b, total):
+    inicio = int(b['inicio'])
+    fim = total if not b['duracao'] else inicio + int(b['duracao']) - 1
+    return range(inicio, min(fim, total) + 1)
+
+def _sorteios(b, n, semente, deterministico):
+    g = np.random.default_rng([semente, zlib.crc32(b['id'].encode())])
+
+    def um():
+        if deterministico:
+            return (None, np.full(n, float(b['moda'])))
+        u = g.random(n)
+        return (u, _triangular(g.random(n), b))
+    if b['tipo'] == 'imprevisto':
+
+        def no_mes(_):
+            u, valor = um()
+            if u is None:
+                return (np.ones(n), valor * b['prob'])
+            return ((u < b['prob']).astype(float), valor)
+        return no_mes
+    u, valor = um()
+    existe = np.full(n, float(b['prob'] >= 0.5)) if u is None else (u < b['prob']).astype(float)
+    return lambda _: (existe, valor)
+
+def _aplicar(b, construtor, efeitos, semente, deterministico):
+    tipo, total = (b['tipo'], len(efeitos.horas))
+    sorteio = _sorteios(b, construtor.n, semente, deterministico)
+    ativos = _meses_ativos(b, total)
+    for m in range(1, total + 1):
+        if tipo != 'imprevisto' and m not in ativos:
+            continue
+        existe, valor = sorteio(m)
+        if m not in ativos:
+            continue
+        ordem = m - int(b['inicio']) + 1
+        if tipo == 'divida':
+            valor = _parcela(valor, b['juros'], int(b['duracao']))
+        elif b['rampa']:
+            valor = valor * min(1.0, ordem / b['rampa'])
+        valor = existe * valor
+        d = max(construtor.data(m, _DIA[tipo]), construtor.inicio)
+        construtor.lancar(_COLUNA[tipo], d, valor)
+        if tipo != 'imprevisto':
+            efeitos.horas[m - 1] += existe * b['horas']
+        t = construtor.grade.slot(d, d, False)
+        if tipo == 'renda' and b['meta'] and (t is not None):
+            efeitos.meta[:, t] += valor
+
+def aplicar(cfg, construtor, semente, deterministico) -> Efeitos:
+    meses = int(construtor.passos.indice_mes.max())
+    efeitos = Efeitos(np.zeros((meses, construtor.n)), np.zeros((construtor.n, len(construtor.grade))))
+    for b in cfg.get('blocos', ()):
+        if b['ativo']:
+            _aplicar(b, construtor, efeitos, semente, deterministico)
+    return efeitos

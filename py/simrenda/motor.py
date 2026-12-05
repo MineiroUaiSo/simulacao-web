@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from datetime import date
 import numpy as np
 from simrenda import agenda as agenda_mod
+from simrenda import blocos as blocos_mod
 from simrenda import macro as macro_mod
 from simrenda import razao as razao_mod
 from simrenda.fase_mensal import Grade, fator_aluguel, par_credito
@@ -60,6 +61,7 @@ class Contexto:
     faturas: np.ndarray
     grade: Grade
     fator_aluguel: np.ndarray
+    blocos: blocos_mod.Efeitos
 
 def _separar(cfg, sobrescrever):
     parametros, opcoes = ({}, {})
@@ -83,11 +85,13 @@ def _preparar(cfg, politica, n, semente, horizonte, deterministico, extra):
     par = sortear_parametros(cfg, n, rng['parametros'], deterministico)
     par = aplicar_duvidas_numericas(cfg, par)
     par.update({k: np.full(n, float(v)) for k, v in trocas.items()})
+    par = blocos_mod.zerar_choques(cfg, par)
     acaso = (lambda nome: None) if deterministico else rng.get
     macro = macro_mod.trajetorias(cfg, par, passos, acaso('macro'))
     agenda = agenda_mod.montar(cfg, par, passos, macro, politica.corte_cartao_mes, acaso('despesas'), opcoes)
+    efeitos = blocos_mod.aplicar(cfg, agenda_mod.construtor(cfg, par, passos, agenda), semente, deterministico)
     razao = razao_mod.Razao.novo(par['caixa_inicial'], duvida(cfg, 'ponte_modo'))
-    return Contexto(cfg, politica, par, passos, macro, agenda, razao, rng, agenda_mod.datas_de_fatura(cfg, passos), Grade(cfg, passos), fator_aluguel(cfg, passos, macro))
+    return Contexto(cfg, politica, par, passos, macro, agenda, razao, rng, agenda_mod.datas_de_fatura(cfg, passos), Grade(cfg, passos), fator_aluguel(cfg, passos, macro), efeitos)
 
 def _passo(ctx, t):
     dias_slot = ctx.grade.dia

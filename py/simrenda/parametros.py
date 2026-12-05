@@ -1,6 +1,7 @@
 import copy
 import json
 import numpy as np
+from simrenda import blocos
 from simrenda.distribuicoes import amostrar, correlacionar, moda
 _TAGS = {'FATO', 'A', 'M', 'B', 'EST', 'VER'}
 _CHAVES = {'fixo': ('valor',), 'tri': ('min', 'moda', 'max'), 'pert': ('min', 'moda', 'max'), 'ln_quantis': ('p10', 'p50', 'p90'), 'ln_trunc': ('min', 'moda', 'max'), 'normal_trunc': ('min', 'mediana', 'max', 'dp'), 'bern': ('p',), 'uniforme': ('min', 'max'), 'estrutura': ()}
@@ -49,6 +50,7 @@ def carregar(caminho):
     for chave, item in cfg['duvidas'].items():
         if 'valor' not in item:
             raise ValueError(f"dúvida '{chave}': falta valor")
+    blocos.validar(cfg)
     return cfg
 
 def _amostravel(spec):

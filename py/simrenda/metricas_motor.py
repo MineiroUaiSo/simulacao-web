@@ -24,8 +24,9 @@ def renda_extra(integ, par):
 
     def liquida(chaves, bruto):
         return _soma(bruto, chaves, janela) - _soma(integ.tributos, chaves, janela) - marketing
-    meta = liquida(integ.fontes_meta, integ.receitas)
-    return {'renda_extra_30d_dia90': meta, 'meta_atingida': meta >= par['meta_valor'], 'renda_extra_30d_dia90_ampla': liquida(FONTES, integ.receitas) - custos, 'renda_por_fonte': {k: integ.receitas[k][:, janela].sum(axis=1) for k in FONTES}, 'renda_extra_competencia_dia90': _soma(integ.competencia, integ.fontes_meta, janela) - marketing, 'saldo_90d': _soma(integ.receitas, FONTES, ate) - integ.marketing[:, ate].sum(axis=1), 'primeiro_real_por_fonte': integ.fontes.primeiro_real_dia, 'horas_max_semana': integ.horas_max, 'horas_projeto': integ.horas_projeto, 'marketing_gasto': integ.marketing.sum(axis=1), 'leads_pagos': sum(integ.fontes.leads_pagos.values())}
+    dos_itens = integ.blocos_meta[:, janela].sum(axis=1)
+    meta = liquida(integ.fontes_meta, integ.receitas) + dos_itens
+    return {'renda_extra_30d_dia90': meta, 'meta_atingida': meta >= par['meta_valor'], 'renda_extra_30d_dia90_ampla': liquida(FONTES, integ.receitas) - custos + dos_itens, 'renda_por_fonte': {k: integ.receitas[k][:, janela].sum(axis=1) for k in FONTES}, 'renda_extra_competencia_dia90': _soma(integ.competencia, integ.fontes_meta, janela) - marketing + dos_itens, 'saldo_90d': _soma(integ.receitas, FONTES, ate) - integ.marketing[:, ate].sum(axis=1), 'primeiro_real_por_fonte': integ.fontes.primeiro_real_dia, 'horas_max_semana': integ.horas_max, 'horas_projeto': integ.horas_projeto, 'marketing_gasto': integ.marketing.sum(axis=1), 'leads_pagos': sum(integ.fontes.leads_pagos.values())}
 
 def _mes_quitacao(divida, meses):
     pico = divida.argmax(axis=1)
@@ -35,7 +36,7 @@ def _mes_quitacao(divida, meses):
     return np.where(divida.max(axis=1) <= _CENTAVO, 0.0, mes)
 
 def _renda_do_mes(integ, quais):
-    return _soma(integ.receitas, integ.fontes_meta, quais) - _soma(integ.tributos, integ.fontes_meta, quais) - integ.marketing[:, quais].sum(axis=1)
+    return _soma(integ.receitas, integ.fontes_meta, quais) - _soma(integ.tributos, integ.fontes_meta, quais) - integ.marketing[:, quais].sum(axis=1) + integ.blocos_meta[:, quais].sum(axis=1)
 
 def longo_prazo(ctx, integ, caixa, divida, horizonte, series):
     meses = ctx.passos.indice_mes[ctx.grade.passo]
