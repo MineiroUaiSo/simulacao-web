@@ -601,12 +601,19 @@ async function perguntar(evento) {
 }
 
 // ---------- geral ----------
+const lerN = () => ($("n").value === "" ? null : Number($("n").value));
+
+function aconselharN() {
+  $("conselho-n").textContent = L.conselhoN(lerN(), estado.ultimo?.p_meta?.valor ?? 0.5);
+}
 function desenhar() {
   desenharNumeros();
   desenharItens();
   desenharPremissas();
   $("horizonte").value = estado.execucao.horizonte;
   $("rapido").checked = estado.execucao.rapido;
+  $("n").value = estado.execucao.n ?? "";
+  aconselharN();
   desenharResultado();
 }
 
@@ -642,6 +649,11 @@ $("cancelar").addEventListener("click", () => {
   ocupado?.();
 });
 $("horizonte").addEventListener("change", () => operar([{ op: "execucao", campos: { horizonte: Number($("horizonte").value) } }]));
+$("n").addEventListener("input", aconselharN);
+$("n").addEventListener("change", () => {
+  const n = lerN();
+  if (n === null || (Number.isInteger(n) && n >= 200 && n <= 100000)) operar([{ op: "execucao", campos: { n } }]);
+});
 $("rapido").addEventListener("change", () => operar([{ op: "execucao", campos: { rapido: $("rapido").checked } }]));
 $("novo").addEventListener("click", () => editar(null));
 $("form-item").addEventListener("submit", salvarItem);

@@ -50,10 +50,12 @@
               <option value="3">3 meses</option><option value="6">6 meses</option><option value="12">1 ano</option>
               <option value="36">3 anos</option><option value="60">5 anos</option>
             </select></label>
+            <label>Simulações (N)<input type="number" id="n" min="200" max="100000" step="100" placeholder="automático" inputmode="numeric"></label>
             <label class="caixa"><input type="checkbox" id="rapido"> Rápido</label>
             <button type="button" id="rodar">Simular</button>
             <button type="button" id="cancelar" class="secundario" hidden>Cancelar</button>
           </div>
+          <p id="conselho-n" class="nota" aria-live="polite"></p>
           <p id="fase" class="nota" role="status"></p>
           <p id="erro" class="erro" role="alert"></p>
           <div id="detalhe"></div>

@@ -1,6 +1,18 @@
 // Lógica pura da interface (sem DOM).
 export const TETO_TOKENS = 4096;
 export const MODELO_PADRAO = "anthropic/claude-sonnet-5.5";
+// margem de 95% de uma proporção estimada com N sorteios; p = 0,5 é o pior caso
+export function conselhoN(n, p = 0.5) {
+  if (n === null) return "Automático: 1.000 no modo rápido; no completo, o simulador para sozinho (até 20.000).";
+  if (!Number.isInteger(n) || n < 200 || n > 100000) return "Use um número inteiro entre 200 e 100000, ou deixe vazio.";
+  const margem = (1.96 * Math.sqrt((p * (1 - p)) / n) * 100).toFixed(1).replace(".", ",");
+  const veredito = n < 2000 ? "Pouco: serve só para explorar"
+    : n < 8000 ? "Bom para comparar cenários"
+    : n <= 20000 ? "Recomendado para decidir"
+    : "Não compensa: suas estimativas pesam muito mais que o sorteio, e o tempo cresce com N";
+  return `${veredito}. Margem do sorteio: cerca de ±${margem} pontos.`;
+}
+
 export const EXECUCAO_PADRAO = { horizonte: 12, semente: 1, n: null, rapido: true };
 export const TIPOS = { renda: "Renda", despesa: "Despesa", divida: "Dívida", imprevisto: "Imprevisto" };
 export const EMBUTIDOS = [
@@ -158,7 +170,7 @@ const OPERACOES = {
     const regras = {
       horizonte: (v) => Number.isInteger(v) && v >= 3 && v <= 120,
       semente: (v) => Number.isInteger(v) && v >= 0 && v <= 1e9,
-      n: (v) => v === null || (Number.isInteger(v) && v >= 200 && v <= 20000),
+      n: (v) => v === null || (Number.isInteger(v) && v >= 200 && v <= 100000),
       rapido: (v) => typeof v === "boolean",
     };
     for (const [k, v] of Object.entries(campos || {})) {

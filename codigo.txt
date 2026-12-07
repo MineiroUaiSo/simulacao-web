@@ -136,6 +136,8 @@ def _outro_renda(c, ajuda):
             c.receber_em('renda_outras', d, c.par['outro_renda_recolocada'] * _outro_empregada(c, m))
 
 def _outro(c):
+    if duvida(c.cfg, 'escopo') == 'individual':
+        return
     ajuda = estrutura(c.cfg, 'outro_ajuda')
     if duvida(c.cfg, 'outro_ajuda_devolve_meses'):
         raise NotImplementedError('devolução da ajuda não modelada (D7)')
@@ -143,8 +145,6 @@ def _outro(c):
     if 'outro_ajuda' in fora:
         ajuda = {**ajuda, 'valor': 0}
     c.lancar('renda_outras', date.fromisoformat(ajuda['data']), ajuda['valor'])
-    if duvida(c.cfg, 'escopo') == 'individual':
-        return
     if 'outro_renda' not in fora:
         _outro_renda(c, ajuda['valor'])
     if 'outro_custo' in fora:
