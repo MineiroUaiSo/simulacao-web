@@ -9,12 +9,11 @@ class Politica:
     plantoes_extras_mes: int = 0
     corte_cartao_mes: float = 0
     mix: str = 'M0'
-    outro_telemedicina: bool = False
     credito_dia25: str = 'ponte_outro_cartao'
 
     @property
     def nome(self) -> str:
-        return f'mkt{self.marketing_total:g}_ex{self.plantoes_extras_mes}_corte{self.corte_cartao_mes:g}_{self.mix}_outro{int(self.outro_telemedicina)}_{self.credito_dia25}'
+        return f'mkt{self.marketing_total:g}_ex{self.plantoes_extras_mes}_corte{self.corte_cartao_mes:g}_{self.mix}_{self.credito_dia25}'
 
 def _aceita_marketing(mixes: dict, mix: str) -> bool:
     fracoes = mixes['fracoes'][mix]

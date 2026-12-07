@@ -145,13 +145,15 @@ async function tentarLembrado() {
 
 // ---------- campos de premissas ----------
 const NOME_FOLHA = {
-  min: "mínimo", moda: "provável", max: "máximo", p: "chance (0 a 1)", valor: "valor", p10: "baixo",
+  min: "mínimo", moda: "mais provável", max: "máximo", p: "chance (0 a 1)", prob: "chance", valor: "valor", p10: "baixo",
   p50: "meio", p90: "alto", mediana: "mediana", dp: "desvio", dia: "dia", data: "data",
   itens: "", internet: "internet", energia: "energia", agua: "água", gasolina_diluida: "gasolina por mês",
   dia_util: "dia útil", fim_de_semana: "fim de semana", por_mes: "mês", depois: "meses seguintes",
   quantidade: "quantidade", honorario: "honorário", degraus: "degrau", mes: "mês", n_parcelas: "nº de parcelas",
   horas: "horas", opcoes_por_mes: "opções por mês", assinatura: "na assinatura", entrega: "na entrega",
   dia_vencimento: "dia do vencimento", dia_fechamento: "dia do fechamento",
+  aluguel: "aluguel", familiar: "parcela familiar", contas: "contas", gasolina: "gasolina",
+  fechamento_cartao: "fechamento do cartão", fatura_cartao: "vencimento da fatura",
 };
 
 // Aceita "param:id", "duvida:id", "id" ou "id.campo"; devolve folhas editáveis.
@@ -159,14 +161,28 @@ const folhasDe = (chave) => L.camposConfig(estado.cfg, chave);
 
 function nomeDe(chave) {
   if (nomes.has(chave)) return nomes.get(chave);
+  const nomeParte = (parte) => /^\d+$/.test(parte)
+    ? String(Number(parte) + 1) : NOME_FOLHA[parte] || parte.replaceAll("_", " ");
   const partes = chave.replace(/^(param|duvida):/, "").split(".");
   for (let i = partes.length - 1; i > 0; i--) {
     const pai = partes.slice(0, i).join(".");
     const nome = nomes.get(pai) || nomes.get(`param:${pai}`) || nomes.get(`duvida:${pai}`);
-    if (nome) return `${nome}: ${partes.slice(i).map((p) => NOME_FOLHA[p] || p).join(" ")}`;
+    if (nome) return `${nome}: ${partes.slice(i).map(nomeParte).filter(Boolean).join(" ")}`;
   }
   const semPrefixo = chave.replace(/^(param|duvida):/, "");
   return nomes.get(`param:${semPrefixo}`) || nomes.get(`duvida:${semPrefixo}`) || semPrefixo.replaceAll("_", " ");
+}
+
+function unidadeDe(chave) {
+  const [id, ...caminho] = chave.replace(/^(param|duvida):/, "").split(".");
+  const folha = caminho.at(-1);
+  if (id === "vencimentos") return "dia do mês";
+  if (["dia", "dia_util", "dia_vencimento", "dia_fechamento"].includes(folha)) return "dia do mês";
+  if (["mes", "meses", "inicio", "duracao"].includes(folha)) return "meses";
+  if (folha === "p") return "";
+  if (folha === "prob") return "0 a 1";
+  if (folha === "data") return "data";
+  return estado.cfg.parametros[id]?.unidade || estado.cfg.duvidas[id]?.unidade || "";
 }
 
 function entradaDe(f, titulo) {
@@ -735,15 +751,16 @@ function filaRevisao() {
   return fila;
 }
 
-function rotuloFolha(f) {
-  return f.caminho.map((parte) => NOME_FOLHA[parte] || parte.replaceAll("_", " "))
-    .filter(Boolean).join(" ");
-}
-
 function campoDeRevisao(form, f, rotulo) {
   const linha = entradaDe(f, rotulo);
   form.append(linha);
   return linha.querySelector("[data-chave]");
+}
+
+function itensDaPergunta(pergunta) {
+  if (pergunta.tipo !== "premissa" || !pergunta.chaves.length) return [];
+  const itens = pergunta.chaves.map((chave) => L.itemDaChave(base.rotulos, chave)).filter(Boolean);
+  return [...new Map(itens.map((item) => [item.id, item])).values()];
 }
 
 function cancelarRevisao() {
@@ -773,6 +790,7 @@ function renderizarPerguntaRevisao() {
   const { fila, indice } = revisao;
   const pergunta = fila[indice];
   if (!pergunta) return concluirRevisao();
+  const itensRelacionados = itensDaPergunta(pergunta);
   const card = falar("revisao", null);
   card.append(
     el("strong", `Revisão ${indice + 1} de ${fila.length} · ${pergunta.grupo || pergunta.categoria || "Dados do plano"}`),
@@ -780,17 +798,18 @@ function renderizarPerguntaRevisao() {
   );
   const form = el("form");
   const controles = [];
+  if (itensRelacionados.length) {
+    form.append(el("p", "Retirar variável! desliga o item relacionado inteiro, não só este campo. Os valores ficam guardados para reativar depois.", "nota"));
+    const retirados = itensRelacionados.filter((item) => estado.cfg.desligados.includes(item.id));
+    if (retirados.length) {
+      form.append(el("p", `Já retirado: ${retirados.map((item) => item.nome).join(", ")}.`, "nota"));
+    }
+  }
   if (pergunta.tipo === "premissa") {
     for (const chave of pergunta.chaves) {
       const f = L.camposConfig(estado.cfg, chave)[0];
       if (!f) continue;
-      const detalhe = rotuloFolha(f);
-      const unidade = f.chave.startsWith("param:")
-        ? estado.cfg.parametros[f.chave.slice(6).split(".")[0]]?.unidade : "";
-      const rotulo = [
-        detalhe ? `${pergunta.rotulo} — ${detalhe}` : pergunta.rotulo,
-        unidade,
-      ].filter(Boolean).join(" · ");
+      const rotulo = [nomeDe(f.chave), unidadeDe(f.chave)].filter(Boolean).join(" · ");
       controles.push(campoDeRevisao(form, f, rotulo));
     }
     if (pergunta.chaves.some((chave) => Array.isArray(L.camposConfig(estado.cfg, chave)[0]?.valor))) {
@@ -861,8 +880,29 @@ function renderizarPerguntaRevisao() {
   const sair = el("button", "Sair sem simular", "secundario");
   sair.type = "button";
   sair.addEventListener("click", cancelarRevisao);
+  const retirar = itensRelacionados
+    .filter((item) => !estado.cfg.desligados.includes(item.id))
+    .map((item) => {
+      const botao = el("button", `Retirar variável! · ${item.nome}`, "secundario");
+      botao.type = "button";
+      botao.addEventListener("click", () => {
+        try {
+          const ops = controles.filter((c) => c.dataset.chave && c.mudou()).map((c) => ({
+            op: "parametro", chave: c.dataset.chave, valor: c.ler(),
+          }));
+          operar([...ops, { op: "ativar", id: item.id, ativo: false }]);
+          desenhar();
+          falar("modelo", `Retirei “${item.nome}” da simulação. Os valores ficam guardados e podem ser reativados na etapa de itens.`);
+          revisao.indice++;
+          renderizarPerguntaRevisao();
+        } catch (e) {
+          erro.textContent = `Não retirei. ${e.message}`;
+        }
+      });
+      return botao;
+    });
   const botoes = el("div", null, "linha");
-  botoes.append(avancar, sair);
+  botoes.append(avancar, ...retirar, sair);
   form.append(erro, botoes);
   form.addEventListener("submit", (evento) => {
     evento.preventDefault();

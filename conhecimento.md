@@ -12,7 +12,7 @@ Que combinação de divulgação, plantão extra, corte de gasto, mistura de fon
 - Fluxos de sorteio separados por subsistema: políticas são comparadas com os mesmos números aleatórios (comparação pareada). A mesma semente repete o resultado.
 - Caixa por passo: choques e horas, renda, entradas, obrigações, crédito quando falta, juros e impostos sobre operação de crédito, quitação das dívidas mais caras primeiro. O que passa do limite vira inadimplência, com multa e mora. O caixa nunca fica negativo.
 - Esgotamento: o risco cresce com as horas semanais e com meses seguidos de carga alta.
-- Política: marketing_total, plantoes_extras_mes, corte_cartao_mes, mix (frações das fontes), outro_telemedicina, credito_dia25.
+- Política: marketing_total, plantoes_extras_mes, corte_cartao_mes, mix (frações das fontes), credito_dia25.
 - Execução: triagem de todas as políticas da grade; depois as melhores e duas referências com N adaptativo até os intervalos ficarem dentro da tolerância; prova de estabilidade; análises de crédito, marketing, "e se" por dúvida, tornado, séries e renda.
 - Recomendação: entre as políticas com limite superior do intervalo de ruína dentro do aceito, a de maior chance de meta; empate pela menor dívida máxima e menos horas. Se nenhuma respeitar, a de menor ruína, com aviso. Há também a versão cautelosa com limiar secundário.
 - Ruína: dívida máxima acima da perda máxima aceita, ou atraso relevante.

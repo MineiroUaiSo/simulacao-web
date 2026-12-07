@@ -111,44 +111,6 @@ def _renda_plantao(c):
             valor = liquido * c.macro.indice_precos[:, t] * real
         c.receber_em('renda_plantao', d, valor)
 
-def _outro_empregada(c, m):
-    cenario = duvida(c.cfg, 'outro_cenario')
-    if cenario == 'mantem':
-        return np.ones(c.n)
-    if cenario == 'retorno':
-        return np.full(c.n, float(m) >= c.par['outro_retorno_mes'][0])
-    if cenario == 'sai':
-        return (m - 2 >= c.par['outro_meses_recolocacao']).astype(float)
-    raise ValueError(f'outro_cenario inválido: {cenario}')
-
-def _outro_renda(c, ajuda):
-    dez = estrutura(c.cfg, 'outro_renda_dez')
-    primeiro = date.fromisoformat(dez['data'])
-    c.receber_em('renda_outras', primeiro, dez['valor'] - ajuda)
-    for m in c.meses:
-        d = c.data(m, int(c.par['outro_renda_dia'][0]))
-        if (d.year, d.month) > (primeiro.year, primeiro.month):
-            c.receber_em('renda_outras', d, c.par['outro_renda_recolocada'] * _outro_empregada(c, m))
-
-def _outro(c):
-    if duvida(c.cfg, 'escopo') == 'individual':
-        return
-    ajuda = estrutura(c.cfg, 'outro_ajuda')
-    if duvida(c.cfg, 'outro_ajuda_devolve_meses'):
-        raise NotImplementedError('devolução da ajuda não modelada (D7)')
-    fora = blocos.desligados(c.cfg)
-    if 'outro_ajuda' in fora:
-        ajuda = {**ajuda, 'valor': 0}
-    c.lancar('renda_outras', date.fromisoformat(ajuda['data']), ajuda['valor'])
-    if 'outro_renda' not in fora:
-        _outro_renda(c, ajuda['valor'])
-    if 'outro_custo' in fora:
-        return
-    dia = c.cfg['parametros']['outro_custo_mes']['valores']['dia']
-    for m in c.meses:
-        if m >= c.par['outro_custo_mes_inicial'][0]:
-            c.pagar_em('outros', c.data(m, dia), c.par['outro_custo_mes'] * c.precos[m - 1])
-
 def _primeiro_mes_fixas(c):
     return 2 if duvida(c.cfg, 'dez_nao_cartao_ja_pago') else 1
 
@@ -230,8 +192,6 @@ def montar(cfg, par, passos, macro, corte, rng, opcoes):
     c = _Construtor(cfg, par, passos, macro, opcoes)
     if not (opcoes.get('sem_renda_plantao') or 'plantao_base' in blocos.desligados(cfg)):
         _renda_plantao(c)
-    if not opcoes.get('sem_outro'):
-        _outro(c)
     if not opcoes.get('sem_despesas_fixas'):
         _fixas(c)
         _cartao(c, corte, rng)

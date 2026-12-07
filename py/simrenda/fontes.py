@@ -109,7 +109,7 @@ def _horista(estado: EstadoFontes, fonte: str, dia: float, semanas: float, horas
     estado.receitas[fonte].agendar(int(fim_mes) + par['tele_recebimento_dias'], receita)
     return (receita, horas)
 
-def passo_semana(estado: EstadoFontes, dia: float, semanas: float, horas_livres: np.ndarray, fracoes_mix: dict, verba_marketing: dict, par: dict, rngs: dict, outro_horas: np.ndarray) -> dict:
+def passo_semana(estado: EstadoFontes, dia: float, semanas: float, horas_livres: np.ndarray, fracoes_mix: dict, verba_marketing: dict, par: dict, rngs: dict) -> dict:
     if sum(fracoes_mix.values()) > 1.0 + 1e-09:
         raise ValueError('frações do mix somam mais que 1')
     agendado, usadas, custo, leads = ({k: np.zeros(estado.n) for k in FONTES} for _ in range(4))
@@ -128,10 +128,8 @@ def passo_semana(estado: EstadoFontes, dia: float, semanas: float, horas_livres:
     for fonte in ('at', 'dev'):
         estado.leads_pagos[fonte] += leads[fonte]
     tele_h = parte['tele'] / semanas
-    outro_h = np.clip(outro_horas, 0.0, estado.cte['outro_h_max'])
     pede_tele = fracoes_mix.get('tele', 0.0) > 0
-    for fonte, horas, pede in (('tele', tele_h, pede_tele), ('outro_tele', outro_h, outro_h > 0)):
-        agendado[fonte], usadas[fonte] = _horista(estado, fonte, dia, semanas, horas, par, pede)
+    agendado['tele'], usadas['tele'] = _horista(estado, 'tele', dia, semanas, tele_h, par, pede_tele)
     saida = {k: Lancamentos(agendado[k], usadas[k], custo[k], leads[k]) for k in FONTES}
     for fonte in ('prod', 'prep'):
         saida[fonte] = passo_assinatura(estado, fonte, dia, semanas, parte[fonte], verba[fonte], par, rngs[fonte])

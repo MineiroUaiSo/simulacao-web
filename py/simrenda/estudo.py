@@ -1,10 +1,10 @@
 import time
-from dataclasses import asdict, replace
+from dataclasses import asdict
 import numpy as np
 from simrenda import estudo_analises as analises
 from simrenda.metricas import prova_estabilidade, resumir, rodar_ate_convergir
 from simrenda.motor import simular
-from simrenda.parametros import aplicar_duvida, duvida, estrutura
+from simrenda.parametros import duvida, estrutura
 from simrenda.politicas import Politica, grade, ordenar, recomendar
 NADA, CORTES = ('nao_fazer_nada', 'so_cortes_e_extra')
 _AMOSTRAS = ('n_triagem', 'n_min', 'n_max', 'lote', 'tol_prob', 'tol_reais', 'n_ese', 'n_credito')
@@ -46,34 +46,31 @@ def _referencias(cfg) -> dict:
     opcoes = estrutura(cfg, 'grade_politicas')
     return {NADA: Politica(), CORTES: Politica(plantoes_extras_mes=max(opcoes['extras']), corte_cartao_mes=max(opcoes['corte']))}
 
-def _elegivel(cfg, politica, outro) -> bool:
+def _elegivel(cfg, politica) -> bool:
     opcoes = estrutura(cfg, 'grade_politicas')
-    return politica.marketing_total in opcoes['marketing'] and politica.plantoes_extras_mes in opcoes['extras'] and (politica.corte_cartao_mes in opcoes['corte']) and (politica.mix in opcoes['mixes']) and (outro in (None, politica.outro_telemedicina))
+    return politica.marketing_total in opcoes['marketing'] and politica.plantoes_extras_mes in opcoes['extras'] and (politica.corte_cartao_mes in opcoes['corte']) and (politica.mix in opcoes['mixes'])
 
-def _recomendador(cfg, finalistas, outro):
-    elegiveis = {k for k, p in finalistas.items() if _elegivel(cfg, p, outro)}
+def _recomendador(cfg, finalistas):
+    elegiveis = {k for k, p in finalistas.items() if _elegivel(cfg, p)}
 
     def escolher(resumos, limiar, amostras=None):
         dentro = {k: v for k, v in resumos.items() if k in elegiveis}
         return recomendar(dentro or resumos, limiar, amostras)
     return escolher
 
-def _finalistas(cfg, politicas, resumos, limiares, top_k, outro=None) -> dict:
+def _finalistas(cfg, politicas, resumos, limiares, top_k) -> dict:
     principal, secundario = limiares
     nomes = ordenar(resumos, principal)[:top_k]
     nomes.append(ordenar(resumos, secundario)[0])
     escolhidas = [politicas[k] for k in dict.fromkeys(nomes)]
-    if duvida(cfg, 'escopo') == 'conjunto' and outro is not False:
-        variantes = [replace(p, outro_telemedicina=True) for p in escolhidas]
-        escolhidas = variantes if outro else escolhidas + variantes
     final = _referencias(cfg)
     usadas = set(final.values())
     final.update({p.nome: p for p in escolhidas if p not in usadas})
     return final
 
-def _rodar_final(cfg, finalistas, horizonte, semente, limiares, opcoes, progresso, outro=None):
+def _rodar_final(cfg, finalistas, horizonte, semente, limiares, opcoes, progresso):
     progresso(f'final: {len(finalistas)} políticas')
-    recomendador = _recomendador(cfg, finalistas, outro)
+    recomendador = _recomendador(cfg, finalistas)
 
     def escolher(resumos):
         return recomendador(resumos, limiares[0])['politica']
@@ -111,19 +108,17 @@ def _analisar(cfg, rec, finalistas, triagem, rodada, horizonte, semente, opcoes,
     saida.update(series=series, renda=renda)
     return saida
 
-def executar(cfg, horizonte, semente, n_triagem=None, n_min=None, n_max=None, lote=None, tol_prob=None, tol_reais=None, n_fixo=None, escopo=None, progresso=print, rapido=False, n_ese=None, n_credito=None, outro=None) -> dict:
+def executar(cfg, horizonte, semente, n_triagem=None, n_min=None, n_max=None, lote=None, tol_prob=None, tol_reais=None, n_fixo=None, progresso=print, rapido=False, n_ese=None, n_credito=None) -> dict:
     inicio = time.perf_counter()
-    if escopo is not None:
-        cfg = aplicar_duvida(cfg, 'escopo', escopo)
     pedidas = dict(zip((*_AMOSTRAS, 'n_fixo'), (n_triagem, n_min, n_max, lote, tol_prob, tol_reais, n_ese, n_credito, n_fixo)))
     opcoes = _opcoes(cfg, rapido, pedidas)
     limiares = (duvida(cfg, 'ruina_maxima_aceita'), duvida(cfg, 'ruina_maxima_secundaria'))
     tempos = {}
     politicas, resumos, _ = _cronometrar(tempos, 'triagem', _triagem, cfg, horizonte, semente, opcoes, progresso)
-    finalistas = _finalistas(cfg, politicas, resumos, limiares, opcoes['top_k'], outro)
-    rodada, escolhas, prova = _cronometrar(tempos, 'final', _rodar_final, cfg, finalistas, horizonte, semente, limiares, opcoes, progresso, outro)
+    finalistas = _finalistas(cfg, politicas, resumos, limiares, opcoes['top_k'])
+    rodada, escolhas, prova = _cronometrar(tempos, 'final', _rodar_final, cfg, finalistas, horizonte, semente, limiares, opcoes, progresso)
     triagem = {k: {'campos': asdict(politicas[k]), 'resumo': r} for k, r in resumos.items()}
-    saida = {'meta': {'horizonte_meses': horizonte, 'semente': semente, 'escopo': duvida(cfg, 'escopo'), 'rapido': rapido, 'opcoes': {k: opcoes.get(k) for k in (*_AMOSTRAS, 'n_fixo')}}, 'triagem': triagem, 'final': {'politicas': {k: asdict(p) for k, p in finalistas.items()}, 'resumos': rodada['resumos']}, 'recomendada': _escolha(escolhas[0], finalistas, rodada['resumos'], limiares[0]), 'recomendada_5pct': _escolha(escolhas[1], finalistas, rodada['resumos'], limiares[1]), 'convergencia': {k: rodada[k] for k in ('n_estrela', 'convergiu', 'historico')}, 'prova_estabilidade': prova, 'fronteira': _fronteira(resumos), **_analisar(cfg, rodada['recomendada'], finalistas, triagem, rodada, horizonte, semente, opcoes, tempos, progresso)}
+    saida = {'meta': {'horizonte_meses': horizonte, 'semente': semente, 'rapido': rapido, 'opcoes': {k: opcoes.get(k) for k in (*_AMOSTRAS, 'n_fixo')}}, 'triagem': triagem, 'final': {'politicas': {k: asdict(p) for k, p in finalistas.items()}, 'resumos': rodada['resumos']}, 'recomendada': _escolha(escolhas[0], finalistas, rodada['resumos'], limiares[0]), 'recomendada_5pct': _escolha(escolhas[1], finalistas, rodada['resumos'], limiares[1]), 'convergencia': {k: rodada[k] for k in ('n_estrela', 'convergiu', 'historico')}, 'prova_estabilidade': prova, 'fronteira': _fronteira(resumos), **_analisar(cfg, rodada['recomendada'], finalistas, triagem, rodada, horizonte, semente, opcoes, tempos, progresso)}
     tempos['total'] = round(time.perf_counter() - inicio, 2)
     saida['tempos_s'] = tempos
     progresso(f"estudo concluído em {tempos['total']} s")

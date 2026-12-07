@@ -18,9 +18,9 @@ export const EXECUCAO_PADRAO = {
 };
 export const TIPOS = { renda: "Renda", despesa: "Despesa", divida: "Dívida", imprevisto: "Imprevisto" };
 export const EMBUTIDOS = [
-  "plantao_base", "outro_renda", "outro_ajuda", "tele", "at", "viab", "dev", "pericia",
-  "prod", "prep", "outro_tele", "extra", "aluguel", "parcela_familiar", "contas", "gasolina",
-  "cartao", "outro_custo", "saude", "pagador", "gasto_inesperado", "entrada_inesperada",
+  "plantao_base", "tele", "at", "viab", "dev", "pericia", "prod", "prep",
+  "extra", "aluguel", "parcela_familiar", "contas", "gasolina", "cartao",
+  "saude", "pagador", "gasto_inesperado", "entrada_inesperada",
 ];
 const CONFIG_PRECISAO_REFORCADA = {
   n_triagem: 5000, n_min: 5000, n_max: 50000, n_ese: 5000,
@@ -249,6 +249,34 @@ export function camposConfig(cfg, chave) {
   }));
 }
 
+export function itemDaChave(rotulos, chave) {
+  const caminho = String(chave).replace(/^(param|duvida):/, "");
+  const itens = rotulos?.itens || [];
+  const encontrados = itens.flatMap((item) =>
+    (item.campos || [])
+      .filter((campo) => caminho === campo || caminho.startsWith(`${campo}.`))
+      .map((campo) => ({ item, comprimento: campo.length })),
+  );
+  const associado = encontrados.reduce(
+    (melhor, atual) => !melhor || atual.comprimento > melhor.comprimento ? atual : melhor,
+    null,
+  );
+  if (associado) return associado.item;
+
+  const id = caminho.split(".")[0];
+  const especiais = {
+    "contas.dia": "contas",
+    "vencimentos.aluguel": "aluguel",
+    "vencimentos.familiar": "parcela_pai",
+    "vencimentos.contas": "contas",
+    "vencimentos.gasolina": "gasolina",
+    "vencimentos.fechamento_cartao": "cartao",
+    "vencimentos.fatura_cartao": "cartao",
+  };
+  const destino = especiais[caminho] || especiais[id];
+  return destino ? itens.find((item) => item.id === destino) || null : null;
+}
+
 export function cfgComPrecisao(cfg, qualidade) {
   const saida = copia(cfg);
   if (qualidade !== "reforcada") return saida;
@@ -297,7 +325,6 @@ export function acoes(campos, mixes) {
     campos.marketing_total ? `Invista ${reais(campos.marketing_total)} em divulgação, no total.` : "Não gaste com divulgação.",
   ];
   if (campos.corte_cartao_mes) saida.push(`Corte ${reais(campos.corte_cartao_mes)} por mês no cartão.`);
-  if (campos.outro_telemedicina) saida.push("A outra pessoa também faz telemedicina.");
   saida.push(`Se faltar dinheiro no vencimento: ${CREDITOS[campos.credito_dia25] || campos.credito_dia25}.`);
   return saida;
 }

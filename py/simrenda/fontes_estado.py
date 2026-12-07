@@ -6,9 +6,9 @@ from .parametros import estrutura, valor_fixo
 SEMANAS_MES = 4.345
 DIAS_SEMANA = 7
 DIAS_MES = SEMANAS_MES * DIAS_SEMANA
-FONTES = ('tele', 'outro_tele', 'extra', 'pericia', 'viab', 'at', 'dev', 'prod', 'prep')
+FONTES = ('tele', 'extra', 'pericia', 'viab', 'at', 'dev', 'prod', 'prep')
 FONTES_META = ('tele', 'dev', 'at', 'viab')
-FONTE_ORIGEM = {'tele': 'servico', 'outro_tele': 'servico', 'extra': 'servico', 'pericia': 'servico', 'viab': 'servico', 'at': 'servico', 'dev': 'dev', 'prod': 'assinatura', 'prep': 'assinatura'}
+FONTE_ORIGEM = {'tele': 'servico', 'extra': 'servico', 'pericia': 'servico', 'viab': 'servico', 'at': 'servico', 'dev': 'dev', 'prod': 'assinatura', 'prep': 'assinatura'}
 FONTES_FILA = ('pericia', 'viab', 'at', 'dev')
 _K_MAX = 200
 _EPS = 1e-06
@@ -93,7 +93,7 @@ def contagem(estado: EstadoFontes, u: np.ndarray, taxa) -> np.ndarray:
     return poisson_inversa(u, taxa, k_max).astype(float)
 
 def _constantes(cfg: dict) -> dict:
-    return {'data_inicio': date.fromisoformat(cfg['meta']['data_inicio']), 'at_parcelas': estrutura(cfg, 'at_parcelas'), 'dev_parcelas': estrutura(cfg, 'dev_parcelas'), 'pericia': estrutura(cfg, 'pericia_nomeacoes_iniciais'), 'pericia_parada_p': cfg['parametros']['pericia_parada_prob_aa']['valores']['p'], 'plantao': estrutura(cfg, 'extra_plantao'), 'prod_preco': estrutura(cfg, 'prod_preco'), 'prep_preco': valor_fixo(cfg, 'prep_preco'), 'outro_h_max': valor_fixo(cfg, 'outro_tele_horas_semana_max'), 'tele_aceite_p': cfg['parametros']['tele_aceite']['valores']['p']}
+    return {'data_inicio': date.fromisoformat(cfg['meta']['data_inicio']), 'at_parcelas': estrutura(cfg, 'at_parcelas'), 'dev_parcelas': estrutura(cfg, 'dev_parcelas'), 'pericia': estrutura(cfg, 'pericia_nomeacoes_iniciais'), 'pericia_parada_p': cfg['parametros']['pericia_parada_prob_aa']['valores']['p'], 'plantao': estrutura(cfg, 'extra_plantao'), 'prod_preco': estrutura(cfg, 'prod_preco'), 'prep_preco': valor_fixo(cfg, 'prep_preco'), 'tele_aceite_p': cfg['parametros']['tele_aceite']['valores']['p']}
 
 def _valor_final(par: dict, cte: dict) -> dict:
     return {'viab': par['viab_preco'], 'at': par['at_ticket'] * cte['at_parcelas']['entrega'], 'dev': par['dev_ticket'] * cte['dev_parcelas']['entrega']}
@@ -104,16 +104,14 @@ def _filas(par: dict, n: int, iniciais: float) -> dict:
 
 def criar_estado(cfg: dict, par: dict, n: int, rngs: dict, deterministico: bool=False) -> EstadoFontes:
     cte = _constantes(cfg)
-    u_outro = rngs['outro_tele'].random(n)
     zero = {k: rngs[k].random(n) < par[f'{k}_receita_zero'] for k in ('prod', 'prep')}
     if deterministico:
-        u_outro = np.zeros(n)
         zero = {k: np.zeros(n, dtype=bool) for k in zero}
     iniciais = cte['pericia']['quantidade']
 
     def vetores(chaves, valor=0.0):
         return {k: np.full(n, valor) for k in chaves}
-    estado = EstadoFontes(n=n, deterministico=deterministico, cte=cte, aceite={'tele': np.asarray(par['tele_aceite']) > 0.5, 'outro_tele': u_outro < cte['tele_aceite_p']}, inicio_dia=vetores(('tele', 'outro_tele'), np.inf), filas=_filas(par, n, iniciais), receitas={k: Agenda(n) for k in FONTES}, fechamentos={k: Agenda(n) for k in ('at', 'dev')}, contratado=vetores(FONTES_FILA), assinantes=vetores(('prod', 'prep')), horas_lancamento=vetores(('prod', 'prep')), pronto_dia=vetores(('prod', 'prep'), np.inf), receita_zero=zero, primeiro_real_dia=vetores(FONTES, np.inf), leads_pagos=vetores(FONTES), gasto_marketing=vetores(FONTES), parada_ate=np.zeros(n), pericia_entregue=np.zeros(n), valor_final=_valor_final(par, cte))
+    estado = EstadoFontes(n=n, deterministico=deterministico, cte=cte, aceite={'tele': np.asarray(par['tele_aceite']) > 0.5}, inicio_dia=vetores(('tele',), np.inf), filas=_filas(par, n, iniciais), receitas={k: Agenda(n) for k in FONTES}, fechamentos={k: Agenda(n) for k in ('at', 'dev')}, contratado=vetores(FONTES_FILA), assinantes=vetores(('prod', 'prep')), horas_lancamento=vetores(('prod', 'prep')), pronto_dia=vetores(('prod', 'prep'), np.inf), receita_zero=zero, primeiro_real_dia=vetores(FONTES, np.inf), leads_pagos=vetores(FONTES), gasto_marketing=vetores(FONTES), parada_ate=np.zeros(n), pericia_entregue=np.zeros(n), valor_final=_valor_final(par, cte))
     estado.contratado['pericia'] += iniciais * cte['pericia']['honorario']
     return estado
 

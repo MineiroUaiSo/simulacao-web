@@ -5,8 +5,8 @@ from dataclasses import dataclass
 import numpy as np
 TIPOS = ('renda', 'despesa', 'divida', 'imprevisto')
 CHOQUES = {'saude': ('burnout_prob_aa', 'afastamento_prob_aa'), 'pagador': ('atraso_pagador_prob_aa', 'perda_escala_prob_aa'), 'gasto_inesperado': ('despesa_inesperada_taxa_aa',), 'entrada_inesperada': ('entrada_inesperada_taxa_aa',)}
-DESPESAS = ('aluguel', 'parcela_familiar', 'contas', 'gasolina', 'cartao', 'outro_custo')
-RENDAS = ('plantao_base', 'outro_renda', 'outro_ajuda', 'tele', 'at', 'viab', 'dev', 'pericia', 'prod', 'prep', 'outro_tele', 'extra')
+DESPESAS = ('aluguel', 'parcela_familiar', 'contas', 'gasolina', 'cartao')
+RENDAS = ('plantao_base', 'tele', 'at', 'viab', 'dev', 'pericia', 'prod', 'prep', 'extra')
 DESLIGAVEIS = RENDAS + DESPESAS + tuple(CHOQUES)
 _FAIXAS = {'min': (0, 1000000000.0), 'moda': (0, 1000000000.0), 'max': (0, 1000000000.0), 'prob': (0, 1), 'inicio': (1, 600), 'duracao': (0, 600), 'rampa': (0, 120), 'horas': (0, 120), 'juros': (0, 1)}
 _INTEIROS = ('inicio', 'duracao', 'rampa')

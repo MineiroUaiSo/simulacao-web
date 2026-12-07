@@ -11,8 +11,8 @@ from simrenda.metricas_motor import longo_prazo, renda_extra
 from simrenda.calendario import construir_passos
 from simrenda.credito import divida_total
 from simrenda.parametros import aplicar_duvida, aplicar_duvidas_numericas, duvida, sortear_parametros, valor_fixo
-FLUXOS = ('parametros', 'macro', 'saude', 'pagador', 'despesas', 'tele', 'outro_tele', 'at', 'viab', 'dev', 'pericia', 'prod', 'prep', 'extra', 'inesperados')
-_OPCOES = ('sem_outro', 'sem_renda_plantao', 'sem_despesas_fixas', 'desde', 'eventos_extra', 'renda_plantao_base_fixa')
+FLUXOS = ('parametros', 'macro', 'saude', 'pagador', 'despesas', 'tele', 'at', 'viab', 'dev', 'pericia', 'prod', 'prep', 'extra', 'inesperados')
+_OPCOES = ('sem_renda_plantao', 'sem_despesas_fixas', 'desde', 'eventos_extra', 'renda_plantao_base_fixa')
 
 @dataclass
 class Resultado:

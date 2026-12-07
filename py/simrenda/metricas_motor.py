@@ -2,7 +2,7 @@ import numpy as np
 from simrenda.fontes import FONTES
 from simrenda.parametros import duvida
 _CENTAVO = 0.005
-_INCLUSOES = (('meta_inclui_plantao_extra', 'extra'), ('meta_inclui_outro', 'outro_tele'))
+_INCLUSOES = (('meta_inclui_plantao_extra', 'extra'),)
 
 def fontes_da_meta(cfg):
     fontes = list(duvida(cfg, 'meta_fontes'))

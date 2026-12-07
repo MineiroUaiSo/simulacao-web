@@ -1,6 +1,4 @@
-from types import SimpleNamespace
 import numpy as np
-from simrenda import agenda as agenda_mod
 from simrenda import blocos, credito, fontes
 from simrenda.pagamentos import Saude, indice_de_vencimento, lancar_tributo, somar_meses
 from simrenda.metricas_motor import fontes_da_meta
@@ -36,8 +34,6 @@ class Integracao:
         base = 0 if 'plantao_base' in self.fora else 1
         self.horas_base = base * ctx.par['plantao_base_horas_mes'] / fontes.SEMANAS_MES
         self.rbt12 = _MESES_ANO * ctx.par['rbt12_inicial_bruto_mes']
-        self.outro_max = valor_fixo(cfg, 'outro_tele_horas_semana_max')
-        self.usa_outro = ctx.politica.outro_telemedicina and duvida(cfg, 'escopo') != 'individual' and ('outro_tele' not in self.fora)
         janela = estrutura(cfg, 'marketing_janela_dias')
         self.janela_mkt = (janela['inicio'], janela['fim'])
         aceitam = estrutura(cfg, 'mixes')['aceitam_marketing']
@@ -105,14 +101,6 @@ class Integracao:
             ctx.agenda.marketing[:, alvo] += gasto
             self.liberar[:, alvo] += gasto
 
-    def _outro_horas(self, ctx, t):
-        mes = int(ctx.passos.indice_mes[self.grade.passo[t]])
-        if not self.usa_outro or mes == 1:
-            return np.zeros(self.n)
-        visao = SimpleNamespace(cfg=ctx.cfg, par=ctx.par, n=self.n)
-        empregada = agenda_mod._outro_empregada(visao, mes)
-        return self.outro_max * (1.0 - empregada)
-
     def _plantao_extra(self, ctx, t):
         semana = (self.datas[t].day - 1) // self.passo
         if semana not in self.semanas_extra[:ctx.politica.plantoes_extras_mes]:
@@ -133,9 +121,9 @@ class Integracao:
         mes = int(ctx.passos.indice_mes[self.grade.passo[t]])
         dos_itens = ctx.blocos.horas[mes - 1]
         livres = fontes.horas_livres(self.horas_base, extra + dos_itens, fator, ctx.par)
-        saida = fontes.passo_semana(self.fontes, dia, semanas, livres, self.fracoes, self.verba, ctx.par, ctx.rng, self._outro_horas(ctx, t))
+        saida = fontes.passo_semana(self.fontes, dia, semanas, livres, self.fracoes, self.verba, ctx.par, ctx.rng)
         self.verba = {k: np.zeros(self.n) for k in fontes.FONTES}
-        projeto = sum((v.horas_usadas for k, v in saida.items() if k not in ('outro_tele', 'extra')))
+        projeto = sum((v.horas_usadas for k, v in saida.items() if k != 'extra'))
         total = self.horas_base * fator + extra + dos_itens + projeto / semanas
         self.saude.horas_semana = total
         self.horas_projeto += projeto
