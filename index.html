@@ -51,11 +51,16 @@
               <option value="36">3 anos</option><option value="60">5 anos</option>
             </select></label>
             <label>Simulações (N)<input type="number" id="n" min="200" max="100000" step="100" placeholder="automático" inputmode="numeric"></label>
-            <label class="caixa"><input type="checkbox" id="rapido"> Rápido</label>
+            <label>Precisão<select id="precisao">
+              <option value="rapida">Rápida — exploração</option>
+              <option value="padrao">Padrão — adaptativa até 20 mil</option>
+              <option value="reforcada">Reforçada — amostras maiores</option>
+            </select></label>
             <button type="button" id="rodar">Simular</button>
             <button type="button" id="cancelar" class="secundario" hidden>Cancelar</button>
           </div>
           <p id="conselho-n" class="nota" aria-live="polite"></p>
+          <button type="button" id="revisar-premissas" class="secundario">Revisar premissas no chat antes de simular</button>
           <p id="fase" class="nota" role="status"></p>
           <p id="erro" class="erro" role="alert"></p>
           <div id="detalhe"></div>
@@ -78,6 +83,7 @@
     <section id="aba-conversa" class="aba" hidden>
       <h2>Conversa com a IA</h2>
       <p class="nota">A IA recebe seus dados e documentos. Eles vão para o OpenRouter com coleta de dados recusada. Nada muda sem você tocar em Aplicar.</p>
+      <p class="nota">A revisão guiada é local: confirma ou ajusta as premissas, sem enviar dados à IA e sem custo de API.</p>
       <div id="falas" aria-live="polite"></div>
       <form id="perguntar">
         <label for="pergunta">Pergunte ou peça uma mudança</label>

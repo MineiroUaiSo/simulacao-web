@@ -81,6 +81,14 @@ main { max-width: 72rem; margin: 0 auto; padding: 0.75rem 1rem 6rem; }
 .rodar label { margin: 0; }
 .rodar #rodar { flex: 1 1 8rem; }
 #detalhe li { margin: 0.3rem 0; }
+#detalhe details { border-top: 1px solid var(--linha); padding: 0.65rem 0; }
+#detalhe summary { cursor: pointer; font-weight: 600; }
+#detalhe h4 { margin: 0.9rem 0 0.3rem; }
+.tabela-scroll { overflow-x: auto; margin: 0.5rem 0; }
+#detalhe table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+#detalhe th, #detalhe td { padding: 0.45rem 0.55rem; border-bottom: 1px solid var(--linha); text-align: left; }
+#detalhe th { white-space: nowrap; }
+#detalhe td { font-variant-numeric: tabular-nums; }
 
 .titulo { display: flex; justify-content: space-between; align-items: center; gap: 1rem; margin-top: 1.25rem; }
 .titulo h2 { margin: 0; }
@@ -104,6 +112,11 @@ summary { cursor: pointer; padding: 0.8rem 0; font-weight: 600; }
 #falas > div { white-space: pre-wrap; overflow-wrap: anywhere; padding: 0.7rem 0.85rem; margin: 0.6rem 0; background: var(--folha); border: 1px solid var(--linha); border-radius: 4px; }
 #falas > .eu { margin-left: 15%; border-color: var(--verde); }
 #falas > .proposta { border-top: 4px solid var(--ambar); white-space: normal; }
+#falas > .revisao { border-top: 4px solid var(--verde); white-space: normal; }
+.revisao form { display: grid; gap: 0.55rem; }
+.revisao form .linha { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.revisao form label { margin: 0; }
+.revisao form .erro:empty { display: none; }
 .proposta dl { margin: 0.5rem 0; }
 .proposta dt { font-weight: 700; margin-top: 0.6rem; }
 .proposta dd { margin: 0.15rem 0; font-size: 0.9rem; }

@@ -15,6 +15,7 @@ let estado = null;     // cópia de trabalho do usuário (gravada cifrada)
 let cofre = null;      // { chave, cabecalho } do estado
 let nomes = new Map(); // chave -> nome em português
 let conversa = [];
+let revisao = null;
 let trabalhador = null;
 let seq = 0;
 let ocupado = null;
@@ -152,35 +153,20 @@ const NOME_FOLHA = {
   horas: "horas", opcoes_por_mes: "opções por mês", assinatura: "na assinatura", entrega: "na entrega",
   dia_vencimento: "dia do vencimento", dia_fechamento: "dia do fechamento",
 };
-const folhas = (v, caminho = []) =>
-  v && typeof v === "object" && !(Array.isArray(v) && v.every((x) => typeof x !== "object"))
-    ? Object.entries(v).flatMap(([k, x]) => folhas(x, [...caminho, k]))
-    : [[caminho, v]];
 
-// Aceita "param:id", "id" ou "id.campo"; devolve as folhas editáveis.
-function folhasDe(chave) {
-  const forcado = chave.startsWith("param:");
-  const [id, ...resto] = chave.replace(/^param:/, "").split(".");
-  const duvida = !forcado && estado.cfg.duvidas[id] && !estado.cfg.parametros[id];
-  const spec = duvida ? estado.cfg.duvidas[id] : estado.cfg.parametros[id];
-  if (!spec) return [];
-  let raiz = duvida ? spec.valor : spec.valores;
-  for (const p of resto) raiz = raiz?.[p];
-  const prefixo = [(duvida ? "" : "param:") + id, ...resto].join(".");
-  return folhas(raiz).map(([c, v]) => ({
-    chave: [prefixo, ...c].join("."), caminho: c, valor: v, spec: duvida ? spec : null,
-  }));
-}
+// Aceita "param:id", "duvida:id", "id" ou "id.campo"; devolve folhas editáveis.
+const folhasDe = (chave) => L.camposConfig(estado.cfg, chave);
 
 function nomeDe(chave) {
   if (nomes.has(chave)) return nomes.get(chave);
-  const partes = chave.split(".");
+  const partes = chave.replace(/^(param|duvida):/, "").split(".");
   for (let i = partes.length - 1; i > 0; i--) {
     const pai = partes.slice(0, i).join(".");
-    const nome = nomes.get(pai) || nomes.get(`param:${pai}`);
+    const nome = nomes.get(pai) || nomes.get(`param:${pai}`) || nomes.get(`duvida:${pai}`);
     if (nome) return `${nome}: ${partes.slice(i).map((p) => NOME_FOLHA[p] || p).join(" ")}`;
   }
-  return nomes.get(`param:${chave}`) || chave.replace("param:", "").replaceAll("_", " ");
+  const semPrefixo = chave.replace(/^(param|duvida):/, "");
+  return nomes.get(`param:${semPrefixo}`) || nomes.get(`duvida:${semPrefixo}`) || semPrefixo.replaceAll("_", " ");
 }
 
 function entradaDe(f, titulo) {
@@ -443,25 +429,46 @@ function rodando(sim) {
 async function rodar() {
   if (ocupado) return;
   $("erro").textContent = "";
+  const qualidade = estado.execucao.qualidade || (estado.execucao.rapido ? "rapida" : "padrao");
+  if (qualidade === "reforcada" &&
+      !confirm("A amostragem reforçada pode demorar bem mais. Ela reduz erro de simulação, não valida as premissas. Continuar?")) return;
   rodando(true);
-  const opcoes = { ...estado.execucao };
+  const opcoes = { ...estado.execucao, rapido: qualidade === "rapida" };
+  delete opcoes.qualidade;
+  const opcoesResultado = { ...opcoes, qualidade };
   const inicio = performance.now();
   let fase = "Preparando";
   $("fase").textContent = fase;
   try {
-    const r = await pedir({ acao: "executar", cfg: JSON.stringify(estado.cfg), sets: [], opcoes }, (m) => {
+    const cfgExecucao = L.cfgComPrecisao(estado.cfg, qualidade);
+    const r = await pedir({ acao: "executar", cfg: JSON.stringify(cfgExecucao), sets: [], opcoes }, (m) => {
       if (m.tipo === "fase") fase = m.texto;
       const s = Math.round((performance.now() - inicio) / 1000);
       $("fase").textContent = m.tipo === "sim" ? `${fase} · simulação ${m.texto} · ${s} s` : fase;
     });
     const rec = r.recomendada;
+    const variacao = r.prova_estabilidade.variacao_max[rec.politica] || {};
     const ultimo = {
-      opcoes, segundos: Math.round((performance.now() - inicio) / 1000),
+      opcoes: opcoesResultado, segundos: Math.round((performance.now() - inicio) / 1000),
       p_meta: rec.resumo.p_meta, p_ruina: rec.resumo.p_ruina, nenhuma: rec.nenhuma_respeita_limiar,
       acoes: L.acoes(rec.campos, r.mixes),
       cauteloso: { p_meta: r.recomendada_5pct.resumo.p_meta, p_ruina: r.recomendada_5pct.resumo.p_ruina, acoes: L.acoes(r.recomendada_5pct.campos, r.mixes) },
       incertezas: r.tornado.slice(0, 5), n: r.convergencia.n_estrela, convergiu: r.convergencia.convergiu,
+      amostragem: r.meta.opcoes,
+      estabilidade: {
+        n_final: r.prova_estabilidade.n_final,
+        variacao, tol_prob: r.meta.opcoes.tol_prob,
+      },
+      marcos: L.marcosPlano(r.series, opcoes.horizonte),
+      marketing: r.marketing,
+      credito: r.credito_dia25.recomendada,
+      investimento: {
+        fracoes: r.mixes.fracoes[rec.campos.mix] || {},
+        marketing_total: rec.campos.marketing_total,
+        credito_dia25: rec.campos.credito_dia25,
+      },
       versaoCfg: await versaoDe(estado.cfg),
+      versaoExec: await versaoDe(estado.execucao),
     };
     estado = { ...estado, ultimo, historico: [...estado.historico, ultimo].slice(-8) };
     gravar();
@@ -476,22 +483,152 @@ async function rodar() {
 
 async function desenharResultado() {
   const u = estado.ultimo;
+  const percentual = (p) => p?.valor == null ? "–" : `${(p.valor * 100).toFixed(0)}%`;
+  const pctPrecisao = (v) => Number.isFinite(v) ? `${(v * 100).toFixed(1)}%` : "–";
+  const faixa = (x) => x?.p50 == null ? "–"
+    : `${L.reais(x.p50)} (${L.reais(x.p5)}–${L.reais(x.p95)})`;
+  const tabela = (cabecalhos, linhas) => {
+    const caixa = el("div", null, "tabela-scroll");
+    const t = el("table");
+    const cab = el("thead");
+    const tr = el("tr");
+    for (const texto of cabecalhos) {
+      const th = el("th", texto);
+      th.scope = "col";
+      tr.append(th);
+    }
+    cab.append(tr);
+    const corpo = el("tbody");
+    for (const linha of linhas) {
+      const r = el("tr");
+      for (const texto of linha) r.append(el("td", texto));
+      corpo.append(r);
+    }
+    t.append(cab, corpo);
+    caixa.append(t);
+    return caixa;
+  };
   const numero = (titulo, p) => {
     const bloco = el("p", titulo);
-    bloco.append(el("strong", p ? `${(p.valor * 100).toFixed(0)}%` : "–"), el("small", p ? L.chance(p.valor) : "ainda não simulado"));
+    const ic = p && Number.isFinite(p.lo) && Number.isFinite(p.hi)
+      ? `IC Monte Carlo 95%: ${pctPrecisao(p.lo)}–${pctPrecisao(p.hi)}`
+      : p ? L.chance(p.valor) : "ainda não simulado";
+    bloco.append(el("strong", p ? `${(p.valor * 100).toFixed(0)}%` : "–"), el("small", ic));
     return bloco;
   };
   $("placar").replaceChildren(numero("Chance de bater a meta", u?.p_meta), numero("Risco de ruína", u?.p_ruina));
   $("detalhe").replaceChildren();
   if (!u) return;
-  if (u.versaoCfg !== (await versaoDe(estado.cfg))) {
+  if (u.versaoCfg !== (await versaoDe(estado.cfg)) ||
+      (u.versaoExec && u.versaoExec !== (await versaoDe(estado.execucao)))) {
     $("detalhe").append(el("p", "Você mudou algo desde este cálculo. Simule de novo.", "erro"));
   }
   if (u.nenhuma) $("detalhe").append(el("p", "Nenhum plano fica dentro do risco que você aceita. Este é o de menor risco.", "erro"));
   const lista = el("ul");
   lista.append(...u.acoes.map((a) => el("li", a)));
   $("detalhe").append(el("h3", "O que fazer"), lista,
-    el("p", `${u.opcoes.horizonte} meses, ${u.n} futuros, semente ${u.opcoes.semente}, ${u.segundos} s.`, "nota"));
+    el("p", `${u.opcoes.horizonte} meses, N* ${u.n}, modo ${u.opcoes.qualidade}, semente ${u.opcoes.semente}, ${u.segundos} s${u.convergiu === false ? " · convergência não atingida" : ""}.`, "nota"));
+
+  if (u.estabilidade) {
+    const variacoes = Object.values(u.estabilidade.variacao || {}).filter(Number.isFinite);
+    const maior = variacoes.length ? Math.max(...variacoes) : null;
+    const aceito = maior != null && maior < u.estabilidade.tol_prob;
+    const prova = el("details");
+    const listaProva = el("ul");
+    listaProva.append(
+      el("li", `Convergência adaptativa: ${u.convergiu ? "atingida" : "não atingida"} em N*=${u.n}.`),
+      el("li", `Prova de estabilidade continuou até N=${u.estabilidade.n_final}; maior variação observada nas probabilidades: ${pctPrecisao(maior)}; tolerância: ${pctPrecisao(u.estabilidade.tol_prob)} (${aceito ? "dentro" : "fora"}).`),
+      el("li", `Amostras: triagem ${u.amostragem?.n_triagem ?? "–"}, sensibilidade ${u.amostragem?.n_ese ?? "–"}, crédito ${u.amostragem?.n_credito ?? "–"}.`),
+    );
+    prova.append(el("summary", "Precisão e estabilidade do cálculo"), listaProva,
+      el("p", "Essas verificações medem erro e estabilidade das simulações sob as premissas escolhidas. Não demonstram que as premissas ou previsões correspondem ao mundo real.", "nota"));
+    $("detalhe").append(prova);
+  }
+
+  if (u.marcos?.length) {
+    const plano = el("details");
+    const resumo = el("summary", "Plano de acompanhamento e projeções");
+    const alocacao = Object.entries(u.investimento?.fracoes || {})
+      .map(([fonte, parte]) => `${L.FONTES[fonte] || fonte}: ${Math.round(parte * 100)}%`)
+      .join("; ");
+    plano.append(resumo,
+      el("p", `Repita a divisão do tempo de projeto (${alocacao || "sem novas fontes"}) e as ações acima. No fechamento de cada semana, compare caixa e dívida reais com a faixa simulada; se sair dela ou mudar uma premissa, atualize os dados e simule novamente. O motor mantém a política escolhida durante o horizonte; não otimiza uma ação diferente para cada semana.`),
+      tabela(["Marco", "Caixa P50 (P5–P95)", "Dívida P50 (P5–P95)"],
+        u.marcos.map((m) => [
+          m.data ? `${m.periodo} · ${m.data}` : m.periodo,
+          faixa(m.caixa), faixa(m.divida),
+        ])),
+      el("p", "P50 é mediana das trajetórias; P5–P95 mostra a variação simulada, não intervalo de confiança. Chance de meta continua sendo a do horizonte total, não de cada semana.", "nota"));
+    $("detalhe").append(plano);
+  }
+
+  const marketing = u.marketing?.linhas || [];
+  if (marketing.length || u.credito?.opcoes?.length) {
+    const investimentos = el("details");
+    investimentos.append(el("summary", "Onde pôr esforço/verba e o que evitar"),
+      el("p", "“Investir” aqui significa tempo de projeto, divulgação e opções de crédito testadas pelo simulador; não inclui carteira de investimentos financeiros."));
+    if (marketing.length) {
+      investimentos.append(el("h4", "Divulgação"));
+      if (u.marketing.mix_trocado) {
+        investimentos.append(el("p", "A comparação de marketing usou outro mix de trabalho, pois o mix recomendado não aceita divulgação. Compare como cenário, não como previsão direta da política escolhida.", "nota"));
+      } else {
+        const semVerba = u.investimento?.marketing_total === 0
+          ? " O modelo não apoia ampliar a verba dentro desta grade."
+          : "";
+        investimentos.append(el("p", `A linha marcada é a verba da política recomendada (${L.reais(u.investimento?.marketing_total)}). As demais linhas variam só essa verba; restante fica fixo.${semVerba}`, "nota"));
+      }
+      investimentos.append(tabela(["Verba total", "P(meta)", "P(ruína)", "Gasto médio"],
+        marketing.map((m) => [
+          `${L.reais(m.marketing_total)}${m.marketing_total === u.investimento?.marketing_total ? " · escolhida" : ""}`,
+          percentual(m.p_meta), percentual(m.p_ruina), L.reais(m.gasto_medio),
+        ])));
+    }
+    if (u.credito?.opcoes?.length) {
+      investimentos.append(el("h4", "Falta de caixa no vencimento"));
+      investimentos.append(el("p", "Comparação troca apenas o tipo de crédito, mantendo o restante do plano. Não é recomendação de investimento.", "nota"));
+      investimentos.append(tabela(["Opção", "Juros P50", "CET/mês", "P(meta)", "P(ruína)"],
+        u.credito.opcoes.map((c) => [
+          `${L.CREDITOS[c.credito] || c.credito}${c.credito === u.investimento?.credito_dia25 ? " · escolhida" : ""}`,
+          L.reais(c.custo_juros?.p50),
+          c.cet_am == null ? "–" : `${(c.cet_am * 100).toFixed(1)}%`,
+          percentual(c.p_meta), percentual(c.p_ruina),
+        ])));
+    }
+    $("detalhe").append(investimentos);
+  }
+
+  if (u.cauteloso) {
+    const prudente = el("details");
+    const cab = el("summary", `Melhor opção prudente: meta ${percentual(u.cauteloso.p_meta)}, ruína ${percentual(u.cauteloso.p_ruina)}`);
+    const acoes = el("ul");
+    acoes.append(...u.cauteloso.acoes.map((a) => el("li", a)));
+    prudente.append(cab, acoes);
+    $("detalhe").append(prudente);
+  }
+
+  if (u.incertezas?.length) {
+    const incertezas = el("details");
+    const itens = el("ul");
+    for (const x of u.incertezas) {
+      const pMeta = Number.isFinite(x.dif_p_meta) ? `${x.dif_p_meta >= 0 ? "+" : ""}${(x.dif_p_meta * 100).toFixed(1)} p.p. em P(meta)` : "";
+      const pRuina = Number.isFinite(x.dif_p_ruina) ? `${x.dif_p_ruina >= 0 ? "+" : ""}${(x.dif_p_ruina * 100).toFixed(1)} p.p. em P(ruína)` : "";
+      const divida = Number.isFinite(x.dif_divida_max_p50)
+        ? `${x.dif_divida_max_p50 >= 0 ? "+" : ""}${L.reais(x.dif_divida_max_p50)} em dívida máx. P50` : "";
+      const detectaveis = [
+        x.detectavel_p_meta && "P(meta)",
+        x.detectavel_p_ruina && "P(ruína)",
+        x.detectavel_divida_max_p50 && "dívida máxima",
+      ].filter(Boolean);
+      const detectabilidade = detectaveis.length
+        ? `diferença detectável em ${detectaveis.join(", ")}`
+        : "diferenças não separadas do ruído da simulação";
+      itens.append(el("li", `${nomeDe(x.parametro)}: ${[pMeta, pRuina, divida, detectabilidade].filter(Boolean).join("; ")}.`));
+    }
+    incertezas.append(el("summary", "Premissas que mais alteram o resultado"), itens,
+      el("p", "Diferenças comparam valores baixos e altos da premissa dentro do modelo; não medem a probabilidade de a premissa estar correta.", "nota"));
+    $("detalhe").append(incertezas);
+  }
+
   const anterior = estado.historico.at(-2);
   if (anterior) {
     $("detalhe").append(el("p", `Antes: meta ${(anterior.p_meta.valor * 100).toFixed(0)}%, ruína ${(anterior.p_ruina.valor * 100).toFixed(0)}% (${anterior.opcoes.horizonte} meses).`, "nota"));
@@ -553,6 +690,247 @@ function mostrarProposta(ops) {
   caixa.scrollIntoView({ block: "nearest" });
 }
 
+const REVISAO_INTERNA = new Set([
+  "mixes", "grade_politicas", "estudo", "passo_demanda_dias", "fase_mensal",
+]);
+const ROTULOS_ITEM = {
+  nome: "Nome", ativo: "Ativo", min: "Valor mínimo (R$)", moda: "Valor provável (R$)",
+  max: "Valor máximo (R$)", prob: "Chance (fração 0–1)", inicio: "Mês de início",
+  duracao: "Duração (meses; 0 = até o fim)", rampa: "Meses até valor cheio",
+  horas: "Horas por semana", juros: "Juros ao mês (fração)", meta: "Conta para a meta",
+};
+
+function camposItemRevisao(item) {
+  const campos = ["nome", "ativo", "min", "moda", "max", "inicio", "duracao"];
+  if (item.tipo === "renda") campos.push("prob", "rampa", "horas", "meta");
+  if (item.tipo === "despesa") campos.push("prob", "rampa", "horas");
+  if (item.tipo === "divida") campos.push("prob", "horas", "juros");
+  if (item.tipo === "imprevisto") campos.push("prob");
+  return campos;
+}
+
+function filaRevisao() {
+  const fila = [];
+  const vistos = new Set();
+  for (const grupo of base.rotulos.grupos) {
+    for (const [chave, rotulo] of grupo.campos) {
+      const raiz = chave.replace(/^(param|duvida):/, "").split(".")[0];
+      if (REVISAO_INTERNA.has(raiz)) continue;
+      const campos = L.camposConfig(estado.cfg, chave).filter((f) => !vistos.has(f.chave));
+      if (!campos.length) continue;
+      campos.forEach((f) => vistos.add(f.chave));
+      fila.push({
+        tipo: "premissa", grupo: grupo.nome, rotulo,
+        chaves: campos.map((f) => f.chave),
+      });
+    }
+  }
+  for (const item of base.rotulos.itens) {
+    fila.push({ tipo: "embutido", id: item.id, rotulo: item.nome });
+  }
+  for (const item of estado.cfg.blocos || []) {
+    fila.push({ tipo: "item", id: item.id, rotulo: item.nome, categoria: L.TIPOS[item.tipo] });
+  }
+  fila.push({ tipo: "execucao", rotulo: "Opções da simulação" });
+  return fila;
+}
+
+function rotuloFolha(f) {
+  return f.caminho.map((parte) => NOME_FOLHA[parte] || parte.replaceAll("_", " "))
+    .filter(Boolean).join(" ");
+}
+
+function campoDeRevisao(form, f, rotulo) {
+  const linha = entradaDe(f, rotulo);
+  form.append(linha);
+  return linha.querySelector("[data-chave]");
+}
+
+function cancelarRevisao() {
+  if (!revisao) return;
+  revisao = null;
+  $("perguntar").hidden = false;
+  $("revisar-premissas").disabled = false;
+  falar("modelo", "Revisão cancelada. Alterações já confirmadas continuam salvas; nenhuma simulação foi iniciada.");
+}
+
+function concluirRevisao() {
+  revisao = null;
+  $("perguntar").hidden = false;
+  $("revisar-premissas").disabled = false;
+  falar("modelo", "Revisão concluída. Vou simular com os valores confirmados.");
+  mostrarAba("painel");
+  rodar();
+}
+
+function pularRevisao() {
+  falar("modelo", "Valores já salvos mantidos; ajustes ainda não confirmados descartados. Iniciando simulação.");
+  concluirRevisao();
+}
+
+function renderizarPerguntaRevisao() {
+  if (!revisao) return;
+  const { fila, indice } = revisao;
+  const pergunta = fila[indice];
+  if (!pergunta) return concluirRevisao();
+  const card = falar("revisao", null);
+  card.append(
+    el("strong", `Revisão ${indice + 1} de ${fila.length} · ${pergunta.grupo || pergunta.categoria || "Dados do plano"}`),
+    el("p", `Vamos confirmar “${pergunta.rotulo}”. Confira os valores abaixo; ajuste o que mudou e avance. Essa revisão é local e não envia seus dados à IA.`),
+  );
+  const form = el("form");
+  const controles = [];
+  if (pergunta.tipo === "premissa") {
+    for (const chave of pergunta.chaves) {
+      const f = L.camposConfig(estado.cfg, chave)[0];
+      if (!f) continue;
+      const detalhe = rotuloFolha(f);
+      const unidade = f.chave.startsWith("param:")
+        ? estado.cfg.parametros[f.chave.slice(6).split(".")[0]]?.unidade : "";
+      const rotulo = [
+        detalhe ? `${pergunta.rotulo} — ${detalhe}` : pergunta.rotulo,
+        unidade,
+      ].filter(Boolean).join(" · ");
+      controles.push(campoDeRevisao(form, f, rotulo));
+    }
+    if (pergunta.chaves.some((chave) => Array.isArray(L.camposConfig(estado.cfg, chave)[0]?.valor))) {
+      form.append(el("p", "Listas aparecem em JSON; pode mantê-las como estão.", "nota"));
+    }
+  } else if (pergunta.tipo === "embutido") {
+    const ativo = !estado.cfg.desligados.includes(pergunta.id);
+    const rotulo = el("label", `${pergunta.rotulo}: usar neste cenário`);
+    const controle = el("input");
+    controle.type = "checkbox";
+    controle.checked = ativo;
+    controle.dataset.embutido = pergunta.id;
+    rotulo.className = "caixa";
+    rotulo.prepend(controle);
+    form.append(rotulo);
+    controles.push(controle);
+  } else if (pergunta.tipo === "item") {
+    const item = estado.cfg.blocos.find((x) => x.id === pergunta.id);
+    if (!item) return cancelarRevisao();
+    for (const campo of camposItemRevisao(item)) {
+      const fake = { chave: `item:${item.id}:${campo}`, valor: item[campo], spec: null };
+      const controle = campoDeRevisao(form, fake, ROTULOS_ITEM[campo]);
+      controle.dataset.itemId = item.id;
+      controle.dataset.itemCampo = campo;
+      controles.push(controle);
+    }
+    if (item.tipo === "divida") {
+      form.append(el("p", "Em dívida, mínimo/provável/máximo representam saldo devedor; juros são fração ao mês.", "nota"));
+    }
+  } else {
+    const entrada = (campo, titulo, valor, tipo = "number") => {
+      const rotulo = el("label", titulo);
+      const controle = el("input");
+      controle.type = tipo;
+      controle.dataset.execucao = campo;
+      if (tipo === "number") {
+        controle.step = "any";
+        controle.inputMode = "decimal";
+      }
+      controle.value = valor == null ? "" : valor;
+      rotulo.append(controle);
+      form.append(rotulo);
+      controles.push(controle);
+    };
+    entrada("horizonte", "Horizonte (meses)", estado.execucao.horizonte);
+    entrada("semente", "Semente da simulação", estado.execucao.semente);
+    entrada("n", "Número fixo de simulações (vazio = automático)", estado.execucao.n);
+    const modo = estado.execucao.qualidade || (estado.execucao.rapido ? "rapida" : "padrao");
+    const linha = el("label", "Precisão");
+    const controle = el("select");
+    controle.dataset.execucao = "qualidade";
+    controle.append(
+      new Option("Rápida — exploração", "rapida"),
+      new Option("Padrão — adaptativa até 20 mil", "padrao"),
+      new Option("Reforçada — amostras maiores, mais demorada", "reforcada"),
+    );
+    controle.value = modo;
+    linha.append(controle);
+    form.append(linha);
+    controles.push(...form.querySelectorAll("[data-execucao]"));
+    form.append(el("p", "A precisão reforçada aumenta triagem, análises e teto adaptativo para 50 mil; só reduz erro Monte Carlo, não incerteza das premissas.", "nota"));
+  }
+
+  const erro = el("p", "", "erro");
+  erro.setAttribute("role", "alert");
+  const avancar = el("button", indice + 1 === fila.length ? "Confirmar e simular" : "Confirmar e próxima");
+  avancar.type = "submit";
+  const sair = el("button", "Sair sem simular", "secundario");
+  sair.type = "button";
+  sair.addEventListener("click", cancelarRevisao);
+  const botoes = el("div", null, "linha");
+  botoes.append(avancar, sair);
+  form.append(erro, botoes);
+  form.addEventListener("submit", (evento) => {
+    evento.preventDefault();
+    try {
+      if (pergunta.tipo === "premissa") {
+        const ops = controles.filter((c) => c.mudou()).map((c) => ({
+          op: "parametro", chave: c.dataset.chave, valor: c.ler(),
+        }));
+        if (ops.length) operar(ops);
+      } else if (pergunta.tipo === "embutido") {
+        const controle = controles[0];
+        const ativo = !estado.cfg.desligados.includes(pergunta.id);
+        if (controle.checked !== ativo) operar([{ op: "ativar", id: pergunta.id, ativo: controle.checked }]);
+      } else if (pergunta.tipo === "item") {
+        const campos = Object.fromEntries(controles
+          .filter((c) => c.mudou())
+          .map((c) => [c.dataset.itemCampo, c.ler()]));
+        if (Object.keys(campos).length) operar([{ op: "editar", id: pergunta.id, campos }]);
+      } else {
+        const dados = Object.fromEntries(controles.map((c) => [c.dataset.execucao, c.value]));
+        const qualidade = dados.qualidade;
+        const n = dados.n.trim() === "" ? null : Number(dados.n);
+        operar([{
+          op: "execucao",
+          campos: {
+            horizonte: Number(dados.horizonte), semente: Number(dados.semente),
+            n, qualidade, rapido: qualidade === "rapida",
+          },
+        }]);
+      }
+      desenhar();
+      falar("modelo", `Anotado: ${pergunta.rotulo}.`);
+      revisao.indice++;
+      renderizarPerguntaRevisao();
+    } catch (e) {
+      erro.textContent = `Não salvei. ${e.message}`;
+    }
+  });
+  card.append(form);
+}
+
+function iniciarRevisao() {
+  if (revisao) return;
+  const fila = filaRevisao();
+  revisao = { fila, indice: 0 };
+  $("perguntar").hidden = true;
+  $("revisar-premissas").disabled = true;
+  mostrarAba("conversa");
+  const totalCampos = fila.reduce((n, q) => {
+    if (q.chaves) return n + q.chaves.length;
+    if (q.tipo === "item") {
+      const item = estado.cfg.blocos.find((x) => x.id === q.id);
+      return n + (item ? camposItemRevisao(item).length : 0);
+    }
+    return n + (q.tipo === "execucao" ? 4 : 1);
+  }, 0);
+  const intro = falar("modelo", null);
+  intro.append(
+    el("strong", "Revisão antes da simulação"),
+    el("p", `Vou percorrer ${fila.length} tópicos e até ${totalCampos} valores de renda, custos, prazos, riscos, itens ativos e opções do cálculo. Ajustes ficam salvos neste aparelho. Grade interna de políticas não entra na revisão.`),
+  );
+  const pular = el("button", "Manter valores salvos e simular");
+  pular.type = "button";
+  pular.addEventListener("click", pularRevisao);
+  intro.append(pular);
+  renderizarPerguntaRevisao();
+}
+
 async function chamarModelo(mensagens) {
   const resp = await fetch("https://openrouter.ai/api/v1/chat/completions", {
     method: "POST",
@@ -604,14 +982,19 @@ async function perguntar(evento) {
 const lerN = () => ($("n").value === "" ? null : Number($("n").value));
 
 function aconselharN() {
-  $("conselho-n").textContent = L.conselhoN(lerN(), estado.ultimo?.p_meta?.valor ?? 0.5);
+  const qualidade = estado.execucao.qualidade || (estado.execucao.rapido ? "rapida" : "padrao");
+  const baseN = L.conselhoN(lerN(), estado.ultimo?.p_meta?.valor ?? 0.5);
+  $("conselho-n").textContent = qualidade !== "reforcada" ? baseN
+    : `${lerN() === null
+      ? "N automático: convergência até 50.000."
+      : baseN} Triagem 5.000, análises maiores e checagem de estabilidade ampliada; demora mais.`;
 }
 function desenhar() {
   desenharNumeros();
   desenharItens();
   desenharPremissas();
   $("horizonte").value = estado.execucao.horizonte;
-  $("rapido").checked = estado.execucao.rapido;
+  $("precisao").value = estado.execucao.qualidade || (estado.execucao.rapido ? "rapida" : "padrao");
   $("n").value = estado.execucao.n ?? "";
   aconselharN();
   desenharResultado();
@@ -649,12 +1032,17 @@ $("cancelar").addEventListener("click", () => {
   ocupado?.();
 });
 $("horizonte").addEventListener("change", () => operar([{ op: "execucao", campos: { horizonte: Number($("horizonte").value) } }]));
+$("precisao").addEventListener("change", () => {
+  const qualidade = $("precisao").value;
+  operar([{ op: "execucao", campos: { qualidade, rapido: qualidade === "rapida" } }]);
+  aconselharN();
+});
 $("n").addEventListener("input", aconselharN);
 $("n").addEventListener("change", () => {
   const n = lerN();
   if (n === null || (Number.isInteger(n) && n >= 200 && n <= 100000)) operar([{ op: "execucao", campos: { n } }]);
 });
-$("rapido").addEventListener("change", () => operar([{ op: "execucao", campos: { rapido: $("rapido").checked } }]));
+$("revisar-premissas").addEventListener("click", iniciarRevisao);
 $("novo").addEventListener("click", () => editar(null));
 $("form-item").addEventListener("submit", salvarItem);
 campo("tipo").addEventListener("change", ajustarEditor);

@@ -13,13 +13,19 @@ export function conselhoN(n, p = 0.5) {
   return `${veredito}. Margem do sorteio: cerca de ±${margem} pontos.`;
 }
 
-export const EXECUCAO_PADRAO = { horizonte: 12, semente: 1, n: null, rapido: true };
+export const EXECUCAO_PADRAO = {
+  horizonte: 12, semente: 1, n: null, rapido: true, qualidade: "rapida",
+};
 export const TIPOS = { renda: "Renda", despesa: "Despesa", divida: "Dívida", imprevisto: "Imprevisto" };
 export const EMBUTIDOS = [
   "plantao_base", "outro_renda", "outro_ajuda", "tele", "at", "viab", "dev", "pericia",
   "prod", "prep", "outro_tele", "extra", "aluguel", "parcela_familiar", "contas", "gasolina",
   "cartao", "outro_custo", "saude", "pagador", "gasto_inesperado", "entrada_inesperada",
 ];
+const CONFIG_PRECISAO_REFORCADA = {
+  n_triagem: 5000, n_min: 5000, n_max: 50000, n_ese: 5000,
+  n_credito: 10000, alvo_prova: 50000,
+};
 const FAIXAS = {
   min: [0, 1e9], moda: [0, 1e9], max: [0, 1e9], prob: [0, 1], inicio: [1, 600],
   duracao: [0, 600], rampa: [0, 120], horas: [0, 120], juros: [0, 1],
@@ -87,11 +93,14 @@ function conferirDistribuicao(id, { dist, valores: v }) {
   if (dist === "ln_trunc") exigir(v.moda > 0, `${id}: o provável deve ser maior que zero.`);
 }
 
-// Chave: "dúvida[.campo]" ou "parâmetro[.campo...]"; "param:" força o parâmetro.
+// "param:" e "duvida:" desambiguam identidades existentes nos dois grupos.
 export function resolver(cfg, chave) {
-  const forcado = String(chave).startsWith("param:");
-  const [id, ...resto] = String(chave).replace(/^param:/, "").split(".");
-  if (!forcado && tem(cfg.duvidas, id)) {
+  const texto = String(chave);
+  const forcaParametro = texto.startsWith("param:");
+  const forcaDuvida = texto.startsWith("duvida:");
+  const [id, ...resto] = texto.replace(/^(param|duvida):/, "").split(".");
+  if (forcaDuvida || (!forcaParametro && tem(cfg.duvidas, id))) {
+    exigir(tem(cfg.duvidas, id), `Dúvida desconhecida: ${chave}.`);
     const [pai, k] = localizar(cfg.duvidas[id], ["valor", ...resto], chave);
     return { pai, k, id, duvida: resto.length ? null : cfg.duvidas[id] };
   }
@@ -172,11 +181,17 @@ const OPERACOES = {
       semente: (v) => Number.isInteger(v) && v >= 0 && v <= 1e9,
       n: (v) => v === null || (Number.isInteger(v) && v >= 200 && v <= 100000),
       rapido: (v) => typeof v === "boolean",
+      qualidade: (v) => ["rapida", "padrao", "reforcada"].includes(v),
     };
     for (const [k, v] of Object.entries(campos || {})) {
       exigir(tem(regras, k) && regras[k](v), `Opção de simulação inválida: ${k} = ${ver(v)}.`);
       s.linhas.push({ rotulo: `simulação: ${k}`, antes: ver(s.execucao[k]), depois: ver(v) });
       s.execucao[k] = v;
+    }
+    if (tem(campos, "qualidade")) {
+      s.execucao.rapido = campos.qualidade === "rapida";
+    } else if (tem(campos, "rapido")) {
+      s.execucao.qualidade = campos.rapido ? "rapida" : "padrao";
     }
   },
   simular(s) { s.simular = true; },
@@ -202,11 +217,53 @@ export function listar(cfg, execucao) {
     "## Itens do plano (id: situação)",
     ...EMBUTIDOS.map((id) => `${id}: ${(cfg.desligados || []).includes(id) ? "desligado" : "ligado"}`),
     "## Parâmetros",
-    ...Object.entries(cfg.parametros).map(([k, v]) => `${k} (${v.dist}): ${JSON.stringify(v.valores)}`),
+    ...Object.entries(cfg.parametros).map(([k, v]) => `param:${k} (${v.dist}): ${JSON.stringify(v.valores)}`),
     "## Dúvidas",
-    ...Object.entries(cfg.duvidas).map(([k, v]) => `${k}: ${JSON.stringify(v.valor)}`),
+    ...Object.entries(cfg.duvidas).map(([k, v]) => `duvida:${k}: ${JSON.stringify(v.valor)}`),
     `## Simulação\n${JSON.stringify(execucao)}`,
   ].join("\n");
+}
+
+function folhasValor(valor, caminho = []) {
+  return valor && typeof valor === "object" &&
+    !(Array.isArray(valor) && valor.every((x) => typeof x !== "object"))
+    ? Object.entries(valor).flatMap(([k, v]) => folhasValor(v, [...caminho, k]))
+    : [[caminho, valor]];
+}
+
+export function camposConfig(cfg, chave) {
+  const forcadoParametro = chave.startsWith("param:");
+  const forcadoDuvida = chave.startsWith("duvida:");
+  const [id, ...resto] = chave.replace(/^(param|duvida):/, "").split(".");
+  const duvida = forcadoDuvida || (!forcadoParametro && cfg.duvidas?.[id] && !cfg.parametros?.[id]);
+  const spec = duvida ? cfg.duvidas[id] : cfg.parametros?.[id];
+  if (!spec) return [];
+  let raiz = duvida ? spec.valor : spec.valores;
+  for (const parte of resto) raiz = raiz?.[parte];
+  const prefixo = [(duvida ? "duvida:" : "param:") + id, ...resto].join(".");
+  return folhasValor(raiz).map(([caminho, valor]) => ({
+    chave: [prefixo, ...caminho].join("."),
+    caminho,
+    valor,
+    spec: duvida ? spec : null,
+  }));
+}
+
+export function cfgComPrecisao(cfg, qualidade) {
+  const saida = copia(cfg);
+  if (qualidade !== "reforcada") return saida;
+  const estudo = saida.parametros?.estudo?.valores;
+  exigir(estudo && typeof estudo === "object", "Configuração de amostragem indisponível.");
+  for (const [chave, minimo] of Object.entries(CONFIG_PRECISAO_REFORCADA)) {
+    exigir(numero(estudo[chave]), `Configuração de amostragem inválida: ${chave}.`);
+    estudo[chave] = Math.max(estudo[chave], minimo);
+  }
+  estudo.n_max = Math.max(estudo.n_max, estudo.n_min);
+  exigir(numero(estudo.tol_prob) && numero(estudo.tol_reais),
+    "Tolerâncias de convergência indisponíveis.");
+  estudo.tol_prob = Math.min(estudo.tol_prob, 0.005);
+  estudo.tol_reais = Math.min(estudo.tol_reais, 125);
+  return saida;
 }
 
 export function chance(p) {
@@ -245,6 +302,63 @@ export function acoes(campos, mixes) {
   return saida;
 }
 
+export function marcosPlano(series, horizonte) {
+  const diaria = series?.diaria;
+  const dias = diaria?.dia;
+  const datas = diaria?.data;
+  if (!Array.isArray(dias) || !Array.isArray(datas) || dias.length !== datas.length || !dias.length) return [];
+
+  const quantis = (fonte, indice) => Object.fromEntries(
+    ["p5", "p50", "p95"].map((p) => [p, fonte?.[p]?.[indice] ?? null]),
+  );
+  const caixa = diaria.caixa;
+  const divida = diaria.divida;
+  const linhas = [];
+  let ultimoIndice = -1;
+  const adicionar = (indice, periodo, data = null) => {
+    if (indice < 0 || indice >= dias.length || indice === ultimoIndice) return;
+    ultimoIndice = indice;
+    linhas.push({
+      periodo, data,
+      caixa: quantis(caixa, indice),
+      divida: quantis(divida, indice),
+    });
+  };
+  const indiceAte = (alvo) => {
+    let indice = -1;
+    for (let i = 0; i < dias.length && Number(dias[i]) <= alvo; i++) {
+      indice = i;
+    }
+    return indice;
+  };
+
+  const meses = Number.isInteger(horizonte) && horizonte > 0 ? horizonte : 0;
+  const ultimoDia = Number(dias.at(-1));
+  const limiteDiario = Math.min(90, meses * 30, Number.isFinite(ultimoDia) ? ultimoDia : 0);
+  for (let alvo = 7; alvo < limiteDiario; alvo += 7) {
+    const indice = indiceAte(alvo);
+    adicionar(indice, `Semana ${Math.ceil(alvo / 7)}`, datas[indice]);
+  }
+  if (limiteDiario > 0) {
+    const indice = indiceAte(limiteDiario);
+    adicionar(indice, limiteDiario >= 90 ? "Fechamento dos primeiros 90 dias" : "Fechamento do horizonte", datas[indice]);
+  }
+
+  const mensal = series?.mensal;
+  if (meses > 3 && mensal) {
+    for (let mes = 4; mes <= meses; mes++) {
+      const indice = mes - 1;
+      if (indice >= (mensal.caixa?.p50?.length || 0)) break;
+      linhas.push({
+        periodo: `Mês ${mes}`, data: null,
+        caixa: quantis(mensal.caixa, indice),
+        divida: quantis(mensal.divida, indice),
+      });
+    }
+  }
+  return linhas;
+}
+
 const ITEM_ESQUEMA = {
   tipo: { type: "string", enum: Object.keys(TIPOS) },
   nome: { type: "string" },
@@ -269,8 +383,8 @@ const FERRAMENTAS = [
   f("editar_item", `Muda campos de um item criado pelo usuário.${NOTA}`, objeto({ id: { type: "string" }, campos: objeto(ITEM_ESQUEMA) }, ["id", "campos"])),
   f("remover_item", `Apaga um item criado pelo usuário.${NOTA}`, objeto({ id: { type: "string" } }, ["id"])),
   f("ativar_item", `Liga ou desliga um item (criado ou do plano).${NOTA}`, objeto({ id: { type: "string" }, ativo: { type: "boolean" } }, ["id", "ativo"])),
-  f("definir_parametro", `Define um parâmetro ou dúvida (chave ou chave.campo).${NOTA}`, objeto({ chave: { type: "string" }, valor: {} }, ["chave", "valor"])),
-  f("configurar_simulacao", `Opções da simulação.${NOTA}`, objeto({ horizonte: { type: "integer" }, semente: { type: "integer" }, n: { type: ["integer", "null"] }, rapido: { type: "boolean" } })),
+  f("definir_parametro", `Define um parâmetro ou dúvida. Use param:<id> ou duvida:<id> quando houver nomes iguais.${NOTA}`, objeto({ chave: { type: "string" }, valor: {} }, ["chave", "valor"])),
+  f("configurar_simulacao", `Opções da simulação.${NOTA}`, objeto({ horizonte: { type: "integer" }, semente: { type: "integer" }, n: { type: ["integer", "null"] }, rapido: { type: "boolean" }, qualidade: { type: "string", enum: ["rapida", "padrao", "reforcada"] } })),
   f("simular", `Roda a simulação.${NOTA}`, objeto({})),
 ];
 const PARA_OP = {
